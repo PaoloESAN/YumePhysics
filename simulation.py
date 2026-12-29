@@ -1,0 +1,950 @@
+import ctypes
+import math
+import time
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
+
+import bpy
+from mathutils import Matrix, Quaternion, Vector
+
+from . import bridge, colliders
+
+
+@dataclass
+class ArmatureSimState:
+    arm_name: str
+    world_ptr: Optional[int] = None
+    dirty: bool = True
+    bone_names: List[str] = field(default_factory=list)
+    bone_parent_ids: List[int] = field(default_factory=list)
+    collider_indices: List[int] = field(default_factory=list)
+    kinematic_scene_handles: List[Tuple[int, object]] = field(default_factory=list)
+    # Cached ctypes buffers to avoid per-frame allocations
+    kparent_buf: object = None
+    collider_buf: object = None
+    out_buf: object = None
+    # Saved base local rotations for clean reset in Real-time mode
+    saved_base_rotations: Dict[str, Tuple[str, Tuple[float, ...]]] = field(default_factory=dict)
+    # World-inertia virtual frame tracking & teleport guard
+    last_arm_pos: Optional[Vector] = None
+    sim_origin_offset: Vector = field(default_factory=lambda: Vector((0.0, 0.0, 0.0)))
+
+
+def sample_blender_wind_fields(scene, depsgraph, target_pos: Vector) -> Tuple[Vector, float, int]:
+    """Sum all visible Blender Force Fields (WIND, TURBULENCE, VORTEX, FORCE) at target_pos.
+
+    Returns (total_force_vector, total_turbulence, active_field_count).
+    """
+    s = scene.yume_settings
+    if not s.use_blender_wind or s.blender_wind_scale <= 1e-5:
+        return Vector((0.0, 0.0, 0.0)), 0.0, 0
+
+    total_vec = Vector((0.0, 0.0, 0.0))
+    total_turb = 0.0
+    count = 0
+    scale = float(s.blender_wind_scale)
+    supported_types = ('WIND', 'TURBULENCE', 'VORTEX', 'FORCE')
+
+    for obj in scene.objects:
+        field = getattr(obj, "field", None)
+        if field is None or field.type not in supported_types:
+            continue
+        if obj.hide_viewport:
+            continue
+
+        eval_obj = obj.evaluated_get(depsgraph) if depsgraph is not None else obj
+        ef = getattr(eval_obj, "field", field)
+        strength = float(ef.strength) * scale
+        if abs(strength) < 1e-5:
+            continue
+
+        mw = eval_obj.matrix_world
+        delta = target_pos - mw.translation
+        dist = delta.length
+
+        # Respect optional max distance / power falloff
+        attenuation = 1.0
+        if getattr(ef, "use_max_distance", False) and dist > float(ef.distance_max):
+            continue
+        falloff_pow = float(getattr(ef, "falloff_power", 0.0))
+        if falloff_pow > 1e-4:
+            d_min = float(ef.distance_min) if getattr(ef, "use_min_distance", False) else 0.0
+            eff_d = max(0.0, dist - d_min)
+            attenuation = 1.0 / (1.0 + (eff_d ** falloff_pow))
+
+        ftype = ef.type
+        if ftype == 'WIND':
+            # Blender Wind Force Field blows along local +Z
+            wdir = (mw.to_3x3() @ Vector((0.0, 0.0, 1.0)))
+            if wdir.length_squared < 1e-8:
+                continue
+            wdir.normalize()
+            total_vec += wdir * (strength * attenuation)
+            noise = float(getattr(ef, "noise", 0.0))
+            if noise > 1e-4:
+                total_turb += abs(strength) * noise * 0.35 * attenuation
+
+        elif ftype == 'TURBULENCE':
+            total_turb += abs(strength) * attenuation
+
+        elif ftype == 'VORTEX':
+            axis = (mw.to_3x3() @ Vector((0.0, 0.0, 1.0)))
+            if axis.length_squared < 1e-8:
+                continue
+            axis.normalize()
+            tangent = axis.cross(delta)
+            if tangent.length_squared < 1e-6:
+                # Character stands right on vortex center: swirl sideways + add turbulence
+                tangent = axis.cross(Vector((1.0, 0.0, 0.0)))
+                if tangent.length_squared < 1e-6:
+                    tangent = axis.cross(Vector((0.0, 1.0, 0.0)))
+            tangent.normalize()
+            total_vec += tangent * (strength * attenuation)
+            total_turb += abs(strength) * 0.35 * attenuation
+
+        elif ftype == 'FORCE':
+            # Radial push (>0 explosion) or pull (<0 magnet)
+            rdir = delta.normalized() if dist > 1e-5 else Vector((0.0, 0.0, 1.0))
+            total_vec += rdir * (strength * attenuation)
+
+        count += 1
+
+    return total_vec, total_turb, count
+
+
+def get_effective_wind_direction(scene) -> Vector:
+    """Return normalized world wind direction from Wind Arrow Object (if set) or Yaw/Pitch sliders."""
+    s = scene.yume_settings
+    if s.wind_object is not None and s.wind_object.name in bpy.data.objects:
+        # SINGLE_ARROW empty points along local +Z
+        d = (s.wind_object.matrix_world.to_3x3() @ Vector((0.0, 0.0, 1.0)))
+        if d.length_squared > 1e-8:
+            return d.normalized()
+    yaw = math.radians(float(s.wind_yaw))
+    pitch = math.radians(float(s.wind_pitch))
+    cp = math.cos(pitch)
+    d = Vector((cp * math.cos(yaw), cp * math.sin(yaw), math.sin(pitch)))
+    return d.normalized() if d.length_squared > 1e-8 else Vector((1.0, 0.0, 0.0))
+
+
+class SimulationManager:
+    def __init__(self):
+        self.states: Dict[str, ArmatureSimState] = {}
+        self.realtime_active: bool = False
+        self.realtime_start_time: float = 0.0
+        self.last_realtime_tick: float = 0.0
+        self.last_frame: Optional[int] = None
+        self._is_stepping: bool = False
+
+    def mark_all_dirty(self) -> None:
+        for st in self.states.values():
+            st.dirty = True
+
+    def clear_all(self) -> None:
+        lib = bridge.load_library()
+        for st in self.states.values():
+            if lib is not None and st.world_ptr:
+                lib.yume_world_destroy(st.world_ptr)
+            st.world_ptr = None
+        self.states.clear()
+        self.last_frame = None
+
+    def _get_or_create_state(self, arm_obj) -> ArmatureSimState:
+        st = self.states.get(arm_obj.name)
+        if st is None:
+            st = ArmatureSimState(arm_name=arm_obj.name)
+            self.states[arm_obj.name] = st
+        return st
+
+    def _find_layer(self, arm_obj, layer_name: str):
+        for layer in arm_obj.data.yume_layers:
+            if layer.name == layer_name:
+                return layer
+        return None
+
+    def _collect_ordered_bones(self, arm_obj) -> List[Tuple[object, object, int, int]]:
+        """Return topological list of (pose_bone, layer, parent_index_in_list, chain_depth)."""
+        active_map = {}
+        for pb in arm_obj.pose.bones:
+            if not pb.yume_enabled:
+                continue
+            layer = self._find_layer(arm_obj, pb.yume_layer)
+            if layer is None or not layer.enabled:
+                continue
+            if not (layer.use_physics or layer.use_flow):
+                continue
+            active_map[pb.name] = (pb, layer)
+
+        if not active_map:
+            return []
+
+        # Topological sort: parents before children
+        ordered_names: List[str] = []
+        visited = set()
+
+        def visit(name: str):
+            if name in visited:
+                return
+            pb, _ = active_map[name]
+            if pb.parent and pb.parent.name in active_map:
+                visit(pb.parent.name)
+            visited.add(name)
+            ordered_names.append(name)
+
+        for name in active_map:
+            visit(name)
+
+        name_to_idx = {n: i for i, n in enumerate(ordered_names)}
+        result = []
+        depths: Dict[int, int] = {}
+
+        for i, name in enumerate(ordered_names):
+            pb, layer = active_map[name]
+            if pb.parent and pb.parent.name in name_to_idx:
+                p_idx = name_to_idx[pb.parent.name]
+                depth = depths[p_idx] + 1
+            else:
+                p_idx = -1
+                depth = 0
+            depths[i] = depth
+            result.append((pb, layer, p_idx, depth))
+
+        return result
+
+    def _fill_transform(self, tf: bridge.YumeTransform, pos: Vector, rot: Quaternion) -> None:
+        tf.pos[0], tf.pos[1], tf.pos[2] = float(pos.x), float(pos.y), float(pos.z)
+        tf.rot[0], tf.rot[1], tf.rot[2], tf.rot[3] = float(rot.x), float(rot.y), float(rot.z), float(rot.w)
+
+    def _bone_rest_world_pose(self, arm_obj, pb) -> Tuple[Vector, Quaternion]:
+        m = arm_obj.matrix_world @ pb.bone.matrix_local
+        pos, rot, _ = m.decompose()
+        return pos, rot.normalized()
+
+    def _parent_rest_world_pose(self, arm_obj, pb) -> Tuple[Vector, Quaternion]:
+        if pb.parent is not None:
+            m = arm_obj.matrix_world @ pb.parent.bone.matrix_local
+        else:
+            m = arm_obj.matrix_world
+        pos, rot, _ = m.decompose()
+        return pos, rot.normalized()
+
+    def _bone_world_pose(self, arm_obj, pb) -> Tuple[Vector, Quaternion]:
+        m = arm_obj.matrix_world @ pb.matrix
+        pos, rot, _ = m.decompose()
+        return pos, rot.normalized()
+
+    def _parent_world_pose(self, arm_obj, pb, depsgraph=None) -> Tuple[Vector, Quaternion]:
+        src_arm = arm_obj.evaluated_get(depsgraph) if depsgraph is not None else arm_obj
+        if pb.parent is not None:
+            eval_parent = src_arm.pose.bones.get(pb.parent.name)
+            m = src_arm.matrix_world @ (eval_parent.matrix if eval_parent else pb.parent.matrix)
+        else:
+            m = src_arm.matrix_world
+        pos, rot, _ = m.decompose()
+        return pos, rot.normalized()
+
+    def _sync_environment(self, lib, world_ptr, scene, depsgraph=None, arm_obj=None) -> None:
+        s = scene.yume_settings
+        lib.yume_world_set_gravity(world_ptr, float(s.gravity[0]), float(s.gravity[1]), float(s.gravity[2]))
+
+        total_vec = Vector((0.0, 0.0, 0.0))
+        total_turb = 0.0
+        any_wind = False
+
+        if s.wind_enabled:
+            wdir = get_effective_wind_direction(scene)
+            total_vec += wdir * float(s.wind_strength)
+            total_turb += float(s.wind_turbulence)
+            any_wind = True
+
+        target_pos = arm_obj.matrix_world.translation if arm_obj is not None else Vector((0.0, 0.0, 0.0))
+        bf_vec, bf_turb, bf_count = sample_blender_wind_fields(scene, depsgraph, target_pos)
+        if bf_count > 0:
+            total_vec += bf_vec
+            total_turb += bf_turb
+            any_wind = True
+
+        wind = bridge.YumeWindParams()
+        wind.enabled = 1 if any_wind else 0
+        mag = total_vec.length
+        if mag > 1e-5:
+            ndir = total_vec / mag
+            wind.direction[0], wind.direction[1], wind.direction[2] = float(ndir.x), float(ndir.y), float(ndir.z)
+            wind.strength = float(mag)
+        else:
+            wind.direction[0], wind.direction[1], wind.direction[2] = 1.0, 0.0, 0.0
+            wind.strength = 0.0
+        wind.turbulence = float(total_turb)
+        wind.noise_scale = float(s.wind_noise_scale)
+        wind.noise_speed = float(s.wind_noise_speed)
+        wind.seed = int(s.wind_seed)
+        lib.yume_world_set_wind(world_ptr, ctypes.byref(wind))
+
+        floor_p = bridge.YumeFloorParams()
+        floor_p.enabled = 1 if s.floor_enabled else 0
+        floor_p.z_height = float(s.floor_z)
+        floor_p.friction = float(s.floor_friction)
+        floor_p.restitution = float(s.floor_restitution)
+        floor_p.collision_layer = 0xFFFF
+        lib.yume_world_set_floor(world_ptr, ctypes.byref(floor_p))
+
+    def _rebuild_armature(self, lib, scene, depsgraph, arm_obj, st: ArmatureSimState) -> bool:
+        ordered = self._collect_ordered_bones(arm_obj)
+        if not ordered:
+            st.bone_names.clear()
+            st.dirty = False
+            return False
+
+        if not st.world_ptr:
+            st.world_ptr = lib.yume_world_create()
+            if not st.world_ptr:
+                return False
+
+        self._sync_environment(lib, st.world_ptr, scene, depsgraph, arm_obj)
+        st.kinematic_scene_handles = colliders.upload_scene_colliders_to_world(
+            lib, st.world_ptr, scene, depsgraph
+        )
+
+        bone_count = len(ordered)
+        bone_descs = (bridge.YumeBoneDesc * bone_count)()
+        rest_tfs = (bridge.YumeTransform * bone_count)()
+        kparent_rest = (bridge.YumeTransform * bone_count)()
+
+        st.bone_names = []
+        st.bone_parent_ids = []
+
+        # Precompute rest world poses and outward vectors for cloth/skirt rings
+        rest_world_poses: List[Tuple[Vector, Quaternion]] = []
+        kparent_world_poses: List[Tuple[Vector, Quaternion]] = []
+        root_indices: List[int] = []
+        # Group cloth ring tails strictly by (layer.name, root_kinematic_parent_name, depth)
+        # so chest ribbons NEVER contaminate the skirt ring centroid!
+        ring_tail_buckets: Dict[Tuple[str, str, int], List[Tuple[int, Vector]]] = {}
+
+        for i, (pb, layer, p_idx, depth) in enumerate(ordered):
+            # Always use true rest pose (bone.matrix_local) so editing sliders mid-sim never bakes deformed poses as rest!
+            b_pos, b_rot = self._bone_rest_world_pose(arm_obj, pb)
+            p_pos, p_rot = self._parent_rest_world_pose(arm_obj, pb)
+            rest_world_poses.append((b_pos, b_rot))
+            kparent_world_poses.append((p_pos, p_rot))
+            r_idx = root_indices[p_idx] if p_idx >= 0 else i
+            root_indices.append(r_idx)
+
+            if layer.bone_shape == 'PANEL_BOX' or layer.use_cloth_links:
+                root_pb = ordered[r_idx][0]
+                kparent_name = root_pb.parent.name if root_pb.parent else "__ROOT__"
+                tail = b_pos + (b_rot @ Vector((0.0, max(0.01, float(pb.length)), 0.0)))
+                ring_tail_buckets.setdefault((layer.name, kparent_name, depth), []).append((i, tail))
+
+        # Compute centroid of each cloth ring level to obtain exact horizontal outward vector per panel
+        ring_centroids: Dict[Tuple[str, str, int], Vector] = {}
+        for key, items in ring_tail_buckets.items():
+            if len(items) >= 3:
+                c = Vector((0.0, 0.0, 0.0))
+                for _, tp in items:
+                    c += tp
+                ring_centroids[key] = c / float(len(items))
+
+        for i, (pb, layer, p_idx, depth) in enumerate(ordered):
+            st.bone_names.append(pb.name)
+            st.bone_parent_ids.append(p_idx)
+
+            desc = bone_descs[i]
+            desc.id = i
+            desc.parent_id = p_idx
+            desc.chain_depth = depth
+            desc.length = max(0.01, float(pb.length))
+
+            if pb.yume_radius_override > 1e-4:
+                desc.radius = float(pb.yume_radius_override)
+            else:
+                desc.radius = max(0.006, float(pb.length) * float(layer.radius_factor))
+
+            falloff_mul = float(layer.chain_falloff) ** depth
+            desc.mass = float(layer.mass)
+            desc.stiffness = max(0.0, min(1.0, float(layer.stiffness) * falloff_mul))
+            desc.damping = float(layer.damping)
+            desc.air_drag = float(layer.air_drag)
+            desc.gravity_scale = float(layer.gravity_scale)
+            desc.swing_limit_rad = math.radians(float(layer.swing_limit))
+            desc.twist_limit_rad = math.radians(float(layer.twist_limit))
+            desc.friction = float(layer.friction)
+            desc.restitution = float(layer.restitution)
+
+            group_bit = 1 << max(0, min(15, int(layer.collision_group) - 1))
+            if layer.collision_mask_all:
+                mask_bits = 0
+                if getattr(layer, "collide_torso", True):
+                    mask_bits |= (1 << 0)
+                if getattr(layer, "collide_legs", True):
+                    mask_bits |= (1 << 1)
+                if getattr(layer, "collide_arms", True):
+                    mask_bits |= (1 << 2)
+                if getattr(layer, "collide_head", True):
+                    mask_bits |= (1 << 3)
+                if getattr(layer, "collide_scene", True):
+                    mask_bits |= 0xFFF0  # Groups 5..16, Floor & Scene objects
+            else:
+                mask_bits = 1 << max(0, min(15, int(layer.collision_mask_group) - 1))
+            desc.collision_layer = group_bit
+            desc.collision_mask = mask_bits
+
+            desc.use_physics = 1 if layer.use_physics else 0
+            desc.use_flow = 1 if layer.use_flow else 0
+            desc.use_collisions = 1 if layer.use_collisions else 0
+            desc.self_collision = 1 if layer.self_collision else 0
+
+            desc.flow_amplitude = math.radians(float(layer.flow_amplitude))
+            desc.flow_frequency = float(layer.flow_frequency)
+            desc.flow_delay = math.radians(float(layer.flow_delay))
+            desc.flow_offset = math.radians(float(layer.flow_offset))
+            desc.flow_falloff = float(layer.flow_falloff)
+            desc.flow_speed = float(layer.flow_speed)
+            desc.flow_roll = math.radians(float(layer.flow_roll))
+            desc.flow_sub_amplitude = math.radians(float(layer.flow_sub_amplitude))
+            desc.flow_sub_frequency = float(layer.flow_sub_frequency)
+            desc.flow_sub_delay = math.radians(float(layer.flow_sub_delay))
+            desc.flow_axis[0] = float(layer.flow_axis[0])
+            desc.flow_axis[1] = float(layer.flow_axis[1])
+            desc.flow_axis[2] = float(layer.flow_axis[2])
+
+            desc.wind_influence = float(layer.wind_influence)
+            desc.wind_phase = math.radians(float(layer.wind_phase))
+
+            b_pos, b_rot = rest_world_poses[i]
+            p_pos, p_rot = kparent_world_poses[i]
+
+            desc.bone_shape_type = 1 if layer.bone_shape == 'PANEL_BOX' else 0
+            desc.panel_width = float(layer.panel_width)
+            desc.panel_thickness = float(layer.panel_thickness)
+
+            root_pb = ordered[root_indices[i]][0]
+            kparent_name = root_pb.parent.name if root_pb.parent else "__ROOT__"
+            centroid = ring_centroids.get((layer.name, kparent_name, depth))
+            if centroid is not None:
+                tail = b_pos + (b_rot @ Vector((0.0, max(0.01, float(pb.length)), 0.0)))
+                out_w = tail - centroid
+                out_w.z = 0.0  # Strictly horizontal outward radial direction!
+                if out_w.length_squared > 1e-8:
+                    out_w.normalize()
+                    root_rot = kparent_world_poses[root_indices[i]][1]
+                    out_local = (root_rot.inverted() @ out_w).normalized()
+                    desc.has_outward = 1
+                    desc.outward_local[0] = float(out_local.x)
+                    desc.outward_local[1] = float(out_local.y)
+                    desc.outward_local[2] = float(out_local.z)
+                else:
+                    desc.has_outward = 0
+            else:
+                desc.has_outward = 0
+
+            self._fill_transform(rest_tfs[i], b_pos, b_rot)
+            self._fill_transform(kparent_rest[i], p_pos, p_rot)
+
+        # Build bone colliders
+        col_items = [
+            (idx, c) for idx, c in enumerate(arm_obj.data.yume_colliders)
+            if c.enabled and c.bone_name in arm_obj.pose.bones
+        ]
+        col_count = len(col_items)
+        st.collider_indices = [idx for idx, _ in col_items]
+
+        col_descs = (bridge.YumeColliderDesc * max(1, col_count))()
+        col_rest = (bridge.YumeTransform * max(1, col_count))()
+
+        for ci, (_, c) in enumerate(col_items):
+            cd = col_descs[ci]
+            cd.id = ci
+            if c.shape_type == 'SPHERE':
+                cd.shape_type = bridge.YUME_SHAPE_SPHERE
+            elif c.shape_type == 'BOX':
+                cd.shape_type = bridge.YUME_SHAPE_BOX
+            else:
+                cd.shape_type = bridge.YUME_SHAPE_CAPSULE
+            cd.radius = float(c.radius)
+            cd.half_height = max(0.001, float(c.length) * 0.5)
+            cd.half_extents[0] = float(c.box_extents[0])
+            cd.half_extents[1] = float(c.box_extents[1])
+            cd.half_extents[2] = float(c.box_extents[2])
+            cd.friction = float(c.friction)
+            cd.restitution = float(c.restitution)
+            cd.collision_layer = 1 << max(0, min(15, int(c.collision_group) - 1))
+            cd.enabled = 1
+
+            c_pos, c_rot = colliders.compute_bone_collider_world_transform(arm_obj, c)
+            self._fill_transform(col_rest[ci], c_pos, c_rot)
+
+        rc = lib.yume_world_rebuild_rig(
+            st.world_ptr,
+            bone_descs, bone_count,
+            rest_tfs, kparent_rest,
+            col_descs if col_count > 0 else None, col_count,
+            col_rest if col_count > 0 else None,
+        )
+
+        # Build automatic lateral cloth ring edges (collide against thighs!) + diagonal shear links
+        lateral_links = []
+        seen_pairs = set()
+        # Map parent -> direct child in ordered list for diagonal shear links
+        child_of: Dict[int, int] = {}
+        for i, (_, _, p_idx, _) in enumerate(ordered):
+            if p_idx >= 0 and p_idx not in child_of:
+                child_of[p_idx] = i
+
+        # Group bone indices by (layer.name, root_kinematic_parent_name, chain_depth) using tail positions
+        # so sleeves/ribbons on different body parts NEVER link across to each other!
+        buckets: Dict[Tuple[str, str, int], List[Tuple[int, Vector, object]]] = {}
+        tail_positions: List[Vector] = []
+        for i, (pb, layer, p_idx, depth) in enumerate(ordered):
+            b_pos, b_rot = rest_world_poses[i]
+            tail = b_pos + (b_rot @ Vector((0.0, max(0.01, float(pb.length)), 0.0)))
+            tail_positions.append(tail)
+            if not (layer.use_physics and (layer.use_cloth_links or layer.bone_shape == 'PANEL_BOX')):
+                continue
+            root_pb = ordered[root_indices[i]][0]
+            kparent_name = root_pb.parent.name if root_pb.parent else "__ROOT__"
+            buckets.setdefault((layer.name, kparent_name, depth), []).append((i, tail, layer))
+
+        for _, items in buckets.items():
+            if len(items) < 2:
+                continue
+            for idx_a, tail_a, layer in items:
+                max_d = float(layer.cloth_link_max_dist)
+                # Find 2 closest neighbors at the same chain depth (left & right in skirt ring)
+                dists = []
+                for idx_b, tail_b, _ in items:
+                    if idx_a == idx_b:
+                        continue
+                    d = (tail_b - tail_a).length
+                    if 0.005 < d <= max_d:
+                        dists.append((d, idx_b))
+                dists.sort(key=lambda x: x[0])
+                for d, idx_b in dists[:2]:
+                    pair = (min(idx_a, idx_b), max(idx_a, idx_b))
+                    if pair in seen_pairs:
+                        continue
+                    seen_pairs.add(pair)
+
+                    # Ring edge link: collides as a virtual cloth surface against body colliders!
+                    ln = bridge.YumeLateralLink()
+                    ln.bone_a = pair[0]
+                    ln.bone_b = pair[1]
+                    ln.rest_distance = float(d)
+                    ln.min_factor = 0.75
+                    ln.max_factor = 1.28
+                    ln.stiffness = float(layer.cloth_link_stiffness)
+                    ln.damping = 0.50
+                    ln.is_cloth_edge = 1
+                    lateral_links.append(ln)
+
+                    # Diagonal shear links to children (prevents folding/zigzagging)
+                    ca = child_of.get(pair[0])
+                    cb = child_of.get(pair[1])
+                    if ca is not None and cb is not None:
+                        for da, db in ((pair[0], cb), (pair[1], ca)):
+                            dpair = (min(da, db), max(da, db))
+                            if dpair in seen_pairs:
+                                continue
+                            seen_pairs.add(dpair)
+                            dd = (tail_positions[db] - tail_positions[da]).length
+                            if dd > 0.005:
+                                sl = bridge.YumeLateralLink()
+                                sl.bone_a = dpair[0]
+                                sl.bone_b = dpair[1]
+                                sl.rest_distance = float(dd)
+                                sl.min_factor = 0.75
+                                sl.max_factor = 1.32
+                                sl.stiffness = float(layer.cloth_link_stiffness) * 0.35
+                                sl.damping = 0.50
+                                sl.is_cloth_edge = 0
+                                lateral_links.append(sl)
+
+        if lateral_links:
+            link_arr = (bridge.YumeLateralLink * len(lateral_links))(*lateral_links)
+            lib.yume_world_set_lateral_links(st.world_ptr, link_arr, len(lateral_links))
+        else:
+            lib.yume_world_set_lateral_links(st.world_ptr, None, 0)
+
+        st.kparent_buf = (bridge.YumeTransform * bone_count)()
+        st.collider_buf = (bridge.YumeTransform * max(1, col_count))()
+        st.out_buf = (bridge.YumeTransform * bone_count)()
+        st.dirty = False
+
+        # Snap initial dynamic state cleanly to current evaluated pose (so raised legs start synced)
+        self.reset_armature(scene, depsgraph, arm_obj, restore_pose=False)
+        return rc == 0
+
+    def save_base_pose(self, arm_obj) -> None:
+        st = self._get_or_create_state(arm_obj)
+        st.saved_base_rotations.clear()
+        for pb in arm_obj.pose.bones:
+            if not pb.yume_enabled:
+                continue
+            mode = pb.rotation_mode
+            if mode == 'QUATERNION':
+                st.saved_base_rotations[pb.name] = (mode, tuple(pb.rotation_quaternion))
+            elif mode == 'AXIS_ANGLE':
+                st.saved_base_rotations[pb.name] = (mode, tuple(pb.rotation_axis_angle))
+            else:
+                st.saved_base_rotations[pb.name] = (mode, tuple(pb.rotation_euler))
+
+    def restore_base_pose(self, arm_obj) -> None:
+        st = self.states.get(arm_obj.name)
+        if not st or not st.saved_base_rotations:
+            return
+        for bname, (mode, vals) in st.saved_base_rotations.items():
+            pb = arm_obj.pose.bones.get(bname)
+            if pb is None:
+                continue
+            if mode == 'QUATERNION':
+                pb.rotation_quaternion = vals
+            elif mode == 'AXIS_ANGLE':
+                pb.rotation_axis_angle = vals
+            else:
+                pb.rotation_euler = vals
+
+    def reset_armature(self, scene, depsgraph, arm_obj, restore_pose: bool = True) -> None:
+        if restore_pose:
+            self.restore_base_pose(arm_obj)
+        lib = bridge.load_library()
+        st = self.states.get(arm_obj.name)
+        if lib is None or st is None or not st.world_ptr or not st.bone_names:
+            return
+
+        bone_count = len(st.bone_names)
+        bone_tfs = (bridge.YumeTransform * bone_count)()
+        for i, bname in enumerate(st.bone_names):
+            pb = arm_obj.pose.bones.get(bname)
+            if pb is None:
+                continue
+            b_pos, b_rot = self._bone_world_pose(arm_obj, pb)
+            self._fill_transform(bone_tfs[i], b_pos, b_rot)
+            p_pos, p_rot = self._parent_world_pose(arm_obj, pb, depsgraph)
+            self._fill_transform(st.kparent_buf[i], p_pos, p_rot)
+
+        col_count = len(st.collider_indices)
+        for ci, idx in enumerate(st.collider_indices):
+            c = arm_obj.data.yume_colliders[idx]
+            c_pos, c_rot = colliders.compute_bone_collider_world_transform(arm_obj, c, depsgraph)
+            self._fill_transform(st.collider_buf[ci], c_pos, c_rot)
+
+        lib.yume_world_reset(
+            st.world_ptr,
+            bone_tfs,
+            st.kparent_buf,
+            st.collider_buf if col_count > 0 else None,
+        )
+
+    def _apply_world_rotation_to_pose_bone(
+        self, arm_obj, pb, world_rot: Quaternion, parent_world_rot: Optional[Quaternion] = None, influence: float = 1.0
+    ) -> None:
+        """Apply simulated world rotation to PoseBone local rotation cleanly, blended by influence."""
+        arm_mat = arm_obj.matrix_world
+        arm_inv_3 = arm_mat.inverted_safe().to_3x3()
+
+        # Desired armature-space rotation of the pose bone
+        arm_rot_mat = (arm_inv_3 @ world_rot.to_matrix()).normalized()
+
+        # Compute local pose rotation matrix relative to bone rest + parent pose
+        if pb.parent is not None:
+            if parent_world_rot is not None:
+                parent_pose_rot = (arm_inv_3 @ parent_world_rot.to_matrix()).normalized()
+            else:
+                parent_pose_rot = pb.parent.matrix.to_3x3().normalized()
+            parent_rest_rot = pb.parent.bone.matrix_local.to_3x3()
+            rest_rel = parent_rest_rot.inverted_safe() @ pb.bone.matrix_local.to_3x3()
+            base_rot = parent_pose_rot @ rest_rel
+        else:
+            base_rot = pb.bone.matrix_local.to_3x3()
+
+        local_rot_mat = base_rot.inverted_safe() @ arm_rot_mat
+        local_q = local_rot_mat.to_quaternion().normalized()
+
+        if influence < 0.9999:
+            local_q = Quaternion((1.0, 0.0, 0.0, 0.0)).slerp(local_q, max(0.0, min(1.0, influence)))
+
+        mode = pb.rotation_mode
+        if mode == 'QUATERNION':
+            pb.rotation_quaternion = local_q
+        elif mode == 'AXIS_ANGLE':
+            axis, angle = local_q.to_axis_angle()
+            pb.rotation_axis_angle = (angle, axis.x, axis.y, axis.z)
+        else:
+            pb.rotation_euler = local_q.to_euler(mode)
+
+    def step_scene(self, scene, depsgraph, dt: float, sim_time: float, is_reset: bool = False) -> None:
+        if self._is_stepping:
+            return
+        lib = bridge.load_library()
+        if lib is None:
+            return
+
+        self._is_stepping = True
+        try:
+            substeps = int(scene.yume_settings.substeps)
+
+            for obj in scene.objects:
+                if obj.type != 'ARMATURE':
+                    continue
+                if not any(pb.yume_enabled for pb in obj.pose.bones):
+                    continue
+
+                st = self._get_or_create_state(obj)
+                if st.dirty or not st.world_ptr:
+                    if not self._rebuild_armature(lib, scene, depsgraph, obj, st):
+                        continue
+                else:
+                    self._sync_environment(lib, st.world_ptr, scene, depsgraph, obj)
+
+                if not st.bone_names:
+                    continue
+
+                if is_reset:
+                    st.last_arm_pos = obj.matrix_world.translation.copy()
+                    st.sim_origin_offset = Vector((0.0, 0.0, 0.0))
+                    self.reset_armature(scene, depsgraph, obj)
+                    continue
+
+                # World Inertia scaling + automatic Teleport / Camera-Cut Guard
+                arm_pos = obj.matrix_world.translation.copy()
+                if st.last_arm_pos is None:
+                    st.last_arm_pos = arm_pos.copy()
+                arm_delta = arm_pos - st.last_arm_pos
+                st.last_arm_pos = arm_pos.copy()
+
+                # Teleport guard: if armature jumps > 0.8m in a single tick, reset cleanly without exploding
+                if arm_delta.length > 0.8:
+                    st.sim_origin_offset = Vector((0.0, 0.0, 0.0))
+                    self.reset_armature(scene, depsgraph, obj, restore_pose=False)
+                    continue
+
+                w_inertia = float(scene.yume_settings.world_inertia)
+                if w_inertia < 0.999:
+                    st.sim_origin_offset += arm_delta * (1.0 - w_inertia)
+                pos_shift = -st.sim_origin_offset
+
+                # Update kinematic scene convex colliders
+                for handle, sobj in st.kinematic_scene_handles:
+                    if sobj is None or sobj.name not in bpy.data.objects:
+                        continue
+                    pos, rot, _ = sobj.evaluated_get(depsgraph).matrix_world.decompose()
+                    tf = bridge.YumeTransform()
+                    self._fill_transform(tf, pos + pos_shift, rot.normalized())
+                    lib.yume_world_update_kinematic_convex(st.world_ptr, handle, ctypes.byref(tf), float(dt))
+
+                # Fill kinematic parent transforms for roots (using evaluated depsgraph for IK/constraints)
+                for i, bname in enumerate(st.bone_names):
+                    if st.bone_parent_ids[i] < 0:
+                        pb = obj.pose.bones.get(bname)
+                        if pb is not None:
+                            p_pos, p_rot = self._parent_world_pose(obj, pb, depsgraph)
+                            self._fill_transform(st.kparent_buf[i], p_pos + pos_shift, p_rot)
+
+                # Fill bone collider transforms (using evaluated depsgraph so IK legs push skirts accurately)
+                col_count = len(st.collider_indices)
+                for ci, idx in enumerate(st.collider_indices):
+                    c = obj.data.yume_colliders[idx]
+                    c_pos, c_rot = colliders.compute_bone_collider_world_transform(obj, c, depsgraph)
+                    self._fill_transform(st.collider_buf[ci], c_pos + pos_shift, c_rot)
+
+                # Single batch C++ call
+                lib.yume_world_step(
+                    st.world_ptr,
+                    float(dt),
+                    float(sim_time),
+                    substeps,
+                    st.kparent_buf,
+                    st.collider_buf if col_count > 0 else None,
+                    st.out_buf,
+                )
+
+                # Apply simulated rotations in topological order (parents before children)
+                world_quats: List[Quaternion] = []
+                for i in range(len(st.bone_names)):
+                    r = st.out_buf[i].rot
+                    world_quats.append(Quaternion((r[3], r[0], r[1], r[2])).normalized())
+
+                layer_inf = {l.name: float(l.influence) for l in obj.data.yume_layers}
+                for i, bname in enumerate(st.bone_names):
+                    pb = obj.pose.bones.get(bname)
+                    if pb is None:
+                        continue
+                    p_idx = st.bone_parent_ids[i]
+                    p_wq = world_quats[p_idx] if p_idx >= 0 else None
+                    inf = layer_inf.get(pb.yume_layer, 1.0)
+                    self._apply_world_rotation_to_pose_bone(obj, pb, world_quats[i], p_wq, influence=inf)
+
+                # Ensure Blender updates pose matrices cleanly for viewport
+                obj.update_tag(refresh={'DATA'})
+        finally:
+            self._is_stepping = False
+
+    def bake_armature(self, context, arm_obj, layer_names: Optional[List[str]] = None) -> int:
+        """Safe frame-sampling bake with optional pre-roll. Never touches foreign constraints."""
+        scene = context.scene
+        depsgraph = context.evaluated_depsgraph_get()
+        fps = scene.render.fps / max(1e-5, scene.render.fps_base)
+        dt = 1.0 / fps
+
+        if scene.use_preview_range:
+            f_start = scene.frame_preview_start
+            f_end = scene.frame_preview_end
+        else:
+            f_start = scene.frame_start
+            f_end = scene.frame_end
+
+        preroll = int(scene.yume_settings.bake_preroll)
+        use_loop = bool(scene.yume_settings.bake_loop)
+        orig_frame = scene.frame_current
+
+        # Collect target pose bones
+        target_bones = []
+        for pb in arm_obj.pose.bones:
+            if not pb.yume_enabled:
+                continue
+            if layer_names is not None and pb.yume_layer not in layer_names:
+                continue
+            layer = self._find_layer(arm_obj, pb.yume_layer)
+            if layer and layer.enabled and (layer.use_physics or layer.use_flow):
+                target_bones.append(pb)
+
+        if not target_bones:
+            return 0
+
+        # Ensure animation data / action exists
+        if arm_obj.animation_data is None:
+            arm_obj.animation_data_create()
+        if arm_obj.animation_data.action is None:
+            arm_obj.animation_data.action = bpy.data.actions.new(name=f"{arm_obj.name}_YumeBaked")
+
+        # Temporarily disable playback handler during bake
+        was_realtime = self.realtime_active
+        self.realtime_active = True
+        try:
+            scene.frame_set(f_start)
+            depsgraph = context.evaluated_depsgraph_get()
+            self.mark_all_dirty()
+            self.step_scene(scene, depsgraph, dt, f_start * dt, is_reset=True)
+
+            if use_loop and f_end > f_start:
+                # Seamless Loop Bake: run 1 full warm-up cycle first so velocity & cloth state match at f_start!
+                cycle_len = f_end - f_start
+                for frame in range(f_start, f_end):
+                    scene.frame_set(frame)
+                    depsgraph = context.evaluated_depsgraph_get()
+                    self.step_scene(scene, depsgraph, dt, (frame - cycle_len) * dt, is_reset=False)
+            else:
+                # Standard static warm-up pre-roll at f_start
+                for p in range(preroll):
+                    t = (f_start - preroll + p) * dt
+                    self.step_scene(scene, depsgraph, dt, t, is_reset=False)
+
+            # Record simulated local quaternions across [f_start..f_end]
+            frames_list = list(range(f_start, f_end + 1))
+            recorded: Dict[str, List[Quaternion]] = {pb.name: [] for pb in target_bones}
+
+            for frame in frames_list:
+                scene.frame_set(frame)
+                depsgraph = context.evaluated_depsgraph_get()
+                self.step_scene(scene, depsgraph, dt, frame * dt, is_reset=False)
+                for pb in target_bones:
+                    if pb.rotation_mode == 'QUATERNION':
+                        q = pb.rotation_quaternion.copy()
+                    elif pb.rotation_mode == 'AXIS_ANGLE':
+                        aa = pb.rotation_axis_angle
+                        q = Quaternion(Vector((aa[1], aa[2], aa[3])), aa[0])
+                    else:
+                        q = pb.rotation_euler.to_quaternion()
+                    recorded[pb.name].append(q.normalized())
+
+            # If Seamless Loop Bake is ON, cross-fade tail frames smoothly to match frame_start exactly
+            if use_loop and len(frames_list) > 4:
+                blend_n = min(8, max(2, len(frames_list) // 5))
+                n_tot = len(frames_list)
+                for bname, quats in recorded.items():
+                    q_start = quats[0]
+                    for k in range(blend_n):
+                        idx = n_tot - blend_n + k
+                        u = float(k + 1) / float(blend_n)
+                        # Smoothstep easing
+                        w = u * u * (3.0 - 2.0 * u)
+                        quats[idx] = quats[idx].slerp(q_start, w).normalized()
+
+            # Write clean keyframes
+            for f_idx, frame in enumerate(frames_list):
+                for pb in target_bones:
+                    q = recorded[pb.name][f_idx]
+                    if pb.rotation_mode == 'QUATERNION':
+                        pb.rotation_quaternion = q
+                        pb.keyframe_insert(data_path="rotation_quaternion", frame=frame)
+                    elif pb.rotation_mode == 'AXIS_ANGLE':
+                        axis, angle = q.to_axis_angle()
+                        pb.rotation_axis_angle = (angle, axis.x, axis.y, axis.z)
+                        pb.keyframe_insert(data_path="rotation_axis_angle", frame=frame)
+                    else:
+                        pb.rotation_euler = q.to_euler(pb.rotation_mode)
+                        pb.keyframe_insert(data_path="rotation_euler", frame=frame)
+
+            # Mute baked layers so simulation doesn't double-apply over baked keyframes
+            baked_layers = {pb.yume_layer for pb in target_bones}
+            for layer in arm_obj.data.yume_layers:
+                if layer.name in baked_layers:
+                    layer.enabled = False
+
+            scene.frame_set(orig_frame)
+            return len(frames_list)
+        finally:
+            self.realtime_active = was_realtime
+
+
+_MANAGER = SimulationManager()
+
+
+def get_manager() -> SimulationManager:
+    return _MANAGER
+
+
+def mark_all_dirty() -> None:
+    _MANAGER.mark_all_dirty()
+
+
+@bpy.app.handlers.persistent
+def _on_frame_change_post(scene, depsgraph):
+    if _MANAGER.realtime_active:
+        return
+    if not bridge.is_native_available():
+        return
+
+    frame = scene.frame_current
+    fps = scene.render.fps / max(1e-5, scene.render.fps_base)
+    dt = 1.0 / fps
+    sim_time = frame * dt
+
+    is_reset = (
+        _MANAGER.last_frame is None
+        or frame == scene.frame_start
+        or frame < _MANAGER.last_frame
+        or (frame - _MANAGER.last_frame) > 5
+    )
+    _MANAGER.last_frame = frame
+    _MANAGER.step_scene(scene, depsgraph, dt, sim_time, is_reset=is_reset)
+
+
+@bpy.app.handlers.persistent
+def _on_load_pre(_dummy):
+    _MANAGER.clear_all()
+
+
+def register():
+    if _on_frame_change_post not in bpy.app.handlers.frame_change_post:
+        bpy.app.handlers.frame_change_post.append(_on_frame_change_post)
+    if _on_load_pre not in bpy.app.handlers.load_pre:
+        bpy.app.handlers.load_pre.append(_on_load_pre)
+
+
+def unregister():
+    if _on_frame_change_post in bpy.app.handlers.frame_change_post:
+        bpy.app.handlers.frame_change_post.remove(_on_frame_change_post)
+    if _on_load_pre in bpy.app.handlers.load_pre:
+        bpy.app.handlers.load_pre.remove(_on_load_pre)
+    _MANAGER.clear_all()

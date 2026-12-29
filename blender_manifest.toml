@@ -1,0 +1,17 @@
+schema_version = "1.0.0"
+
+id = "yume_physics"
+version = "1.0.0"
+name = "Yume Physics"
+tagline = "Fast bone physics with Jolt, collisions, and wind"
+maintainer = "Zutomi"
+type = "add-on"
+
+blender_version_min = "4.2.0"
+
+license = [
+  "SPDX:GPL-3.0-or-later",
+]
+
+[permissions]
+files = "Save and load custom physics presets in the user config folder"
