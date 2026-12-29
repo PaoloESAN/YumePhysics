@@ -1,6 +1,9 @@
 import ctypes
+import hashlib
 import os
 import platform
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Optional
 
@@ -118,6 +121,7 @@ class YumeFloorParams(ctypes.Structure):
 
 _LIB: Optional[ctypes.CDLL] = None
 _LOAD_ERROR: str = ""
+_DLL_DIR_COOKIE = None
 
 
 def get_expected_lib_path() -> Path:
@@ -130,8 +134,62 @@ def get_expected_lib_path() -> Path:
     return lib_dir / "libyume_jolt.so"
 
 
+def _prepare_windows_shadow_dll(lib_path: Path) -> Path:
+    """Copy yume_jolt.dll to a temp shadow location before loading on Windows.
+
+    Prevents Windows file-locking (WinError 5: Access is denied) when Blender
+    uninstalls or updates the add-on while the process is still running.
+    """
+    try:
+        h = hashlib.sha256(lib_path.read_bytes()).hexdigest()[:12]
+        shadow_dir = Path(tempfile.gettempdir()) / "yume_physics_bin"
+        shadow_dir.mkdir(parents=True, exist_ok=True)
+        shadow_path = shadow_dir / f"yume_jolt_{h}.dll"
+        if not shadow_path.exists() or shadow_path.stat().st_size != lib_path.stat().st_size:
+            tmp_copy = shadow_dir / f"yume_jolt_{h}_{os.getpid()}.tmp"
+            shutil.copy2(lib_path, tmp_copy)
+            try:
+                os.replace(tmp_copy, shadow_path)
+            except OSError:
+                # Another Blender instance already wrote the identical hash file
+                if tmp_copy.exists():
+                    tmp_copy.unlink(missing_ok=True)
+        return shadow_path
+    except Exception:
+        return lib_path
+
+
+def unload_library() -> None:
+    """Release the loaded native DLL handle cleanly on add-on unregister."""
+    global _LIB, _DLL_DIR_COOKIE
+    lib = _LIB
+    _LIB = None
+
+    if _DLL_DIR_COOKIE is not None:
+        try:
+            _DLL_DIR_COOKIE.close()
+        except Exception:
+            pass
+        _DLL_DIR_COOKIE = None
+
+    if lib is not None and platform.system() == "Windows":
+        try:
+            handle = getattr(lib, "_handle", None)
+            if handle:
+                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                k32.FreeLibrary.argtypes = [ctypes.c_void_p]
+                k32.FreeLibrary.restype = ctypes.c_int
+                k32.FreeLibrary(ctypes.c_void_p(handle))
+        except Exception:
+            pass
+
+
+def unregister() -> None:
+    unload_library()
+
+
 def load_library() -> Optional[ctypes.CDLL]:
-    global _LIB, _LOAD_ERROR
+    global _LIB, _LOAD_ERROR, _DLL_DIR_COOKIE
     if _LIB is not None:
         return _LIB
 
@@ -141,9 +199,17 @@ def load_library() -> Optional[ctypes.CDLL]:
         return None
 
     try:
-        if platform.system() == "Windows" and hasattr(os, "add_dll_directory"):
-            os.add_dll_directory(str(lib_path.parent))
-        lib = ctypes.CDLL(str(lib_path))
+        load_path = lib_path
+        if platform.system() == "Windows":
+            load_path = _prepare_windows_shadow_dll(lib_path)
+            if hasattr(os, "add_dll_directory"):
+                if _DLL_DIR_COOKIE is not None:
+                    try:
+                        _DLL_DIR_COOKIE.close()
+                    except Exception:
+                        pass
+                _DLL_DIR_COOKIE = os.add_dll_directory(str(load_path.parent))
+        lib = ctypes.CDLL(str(load_path))
         _bind_signatures(lib)
         abi = lib.yume_get_abi_version()
         if abi != YUME_JOLT_ABI_VERSION:

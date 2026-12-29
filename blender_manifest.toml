@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "yume_physics"
-version = "1.0.0"
+version = "1.0.1"
 name = "Yume Physics"
 tagline = "Fast bone physics with Jolt, collisions, and wind"
 maintainer = "Zutomi"

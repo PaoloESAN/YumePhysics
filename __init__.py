@@ -16,7 +16,7 @@ from . import (
 bl_info = {
     "name": "Yume Physics",
     "author": "Zutomi",
-    "version": (1, 0, 0),
+    "version": (1, 0, 1),
     "blender": (4, 1, 0),
     "location": "View3D > Sidebar > Yume Physics",
     "description": "Fast bone physics with Jolt, collisions, and wind",
