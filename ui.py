@@ -61,8 +61,11 @@ class VIEW3D_PT_yume_main(bpy.types.Panel):
         if not bridge.is_native_available():
             warn = layout.box()
             warn.alert = True
-            warn.label(text="Native Jolt DLL missing", icon='ERROR')
-            warn.label(text="Place yume_jolt.dll in YumePhysics/lib/")
+            lib_name = bridge.get_expected_lib_path().name
+            warn.label(text=f"Native engine error ({lib_name})", icon='ERROR')
+            err = bridge.get_load_error()
+            if err:
+                warn.label(text=err[:68])
 
         # Playback / Real-time & Viewport Overlays
         box = layout.box()
