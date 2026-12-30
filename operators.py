@@ -285,25 +285,49 @@ class YUME_OT_collider_autogen(bpy.types.Operator):
 class YUME_OT_collider_autodetect_body(bpy.types.Operator):
     bl_idname = "yume.collider_autodetect_body"
     bl_label = "Auto-Detect Body Colliders"
-    bl_description = "Automatically detect body deform bones (thighs, shins, pelvis, spine, arms, head) for IK/FK rigs and enable collisions"
+    bl_description = "Automatically detect body deform bones (torso, legs, arms, head) for IK/FK rigs and enable collisions"
     bl_options = {'REGISTER', 'UNDO'}
 
+    use_torso: BoolProperty(name="Torso / Spine", default=True)
+    use_legs: BoolProperty(name="Legs (Thighs & Shins)", default=True)
+    use_arms: BoolProperty(name="Arms (Upper Arms & Forearms)", default=True)
+    use_head: BoolProperty(name="Head / Neck", default=True)
     enable_on_layers: BoolProperty(name="Enable Collisions on All Layers", default=True)
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self, width=280)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.label(text="Select body regions to generate colliders:", icon='MOD_PHYSICS')
+        col = layout.column(align=True)
+        col.prop(self, "use_torso")
+        col.prop(self, "use_legs")
+        col.prop(self, "use_arms")
+        col.prop(self, "use_head")
+        layout.separator()
+        layout.prop(self, "enable_on_layers")
 
     def execute(self, context):
         arm = context.active_object
         if not arm or arm.type != 'ARMATURE':
             self.report({'WARNING'}, "Select an Armature first")
             return {'CANCELLED'}
-        created = colliders.auto_detect_body_colliders(arm)
+        created = colliders.auto_detect_body_colliders(
+            arm,
+            use_torso=self.use_torso,
+            use_legs=self.use_legs,
+            use_arms=self.use_arms,
+            use_head=self.use_head,
+        )
         if self.enable_on_layers:
             for layer in arm.data.yume_layers:
                 layer.use_collisions = True
         simulation.mark_all_dirty()
         if not created:
-            self.report({'WARNING'}, "No standard body bones detected; select bones and use 'From Selected'")
+            self.report({'WARNING'}, "No matching body bones detected for selected regions")
             return {'CANCELLED'}
-        self.report({'INFO'}, f"Auto-detected {len(created)} body colliders (IK/FK ready)")
+        self.report({'INFO'}, f"Auto-detected {len(created)} body collider(s)")
         return {'FINISHED'}
 
 
@@ -511,15 +535,19 @@ class YUME_OT_save_preset(bpy.types.Operator):
 class YUME_OT_reset(bpy.types.Operator):
     bl_idname = "yume.reset"
     bl_label = "Reset Simulation"
-    bl_description = "Reset physics bodies and restore base pose"
+    bl_description = "Reset physics bodies and restore base pose in one click"
 
     def execute(self, context):
         mgr = simulation.get_manager()
         depsgraph = context.evaluated_depsgraph_get()
         for obj in context.scene.objects:
             if obj.type == 'ARMATURE':
-                mgr.reset_armature(context.scene, depsgraph, obj)
+                mgr.reset_armature(context.scene, depsgraph, obj, restore_pose=True)
         mgr.last_frame = None
+        if context.screen:
+            for area in context.screen.areas:
+                if area.type == 'VIEW_3D':
+                    area.tag_redraw()
         return {'FINISHED'}
 
 
@@ -537,12 +565,17 @@ class YUME_OT_toggle_realtime(bpy.types.Operator):
             return {'CANCELLED'}
 
         if event.type == 'TIMER':
+            if mgr.is_rendering or (hasattr(bpy.app, "is_job_running") and bpy.app.is_job_running('RENDER')):
+                return {'PASS_THROUGH'}
             now = time.monotonic()
             dt = max(1e-4, min(0.05, now - mgr.last_realtime_tick))
             mgr.last_realtime_tick = now
             sim_time = now - mgr.realtime_start_time
             depsgraph = context.evaluated_depsgraph_get()
-            mgr.step_scene(context.scene, depsgraph, dt, sim_time, is_reset=False)
+            try:
+                mgr.step_scene(context.scene, depsgraph, dt, sim_time, is_reset=False)
+            except ReferenceError:
+                mgr.mark_all_dirty()
             for area in context.screen.areas:
                 if area.type == 'VIEW_3D':
                     area.tag_redraw()

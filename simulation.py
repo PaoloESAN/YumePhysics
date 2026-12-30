@@ -18,7 +18,7 @@ class ArmatureSimState:
     bone_names: List[str] = field(default_factory=list)
     bone_parent_ids: List[int] = field(default_factory=list)
     collider_indices: List[int] = field(default_factory=list)
-    kinematic_scene_handles: List[Tuple[int, object]] = field(default_factory=list)
+    kinematic_scene_handles: List[Tuple[int, str]] = field(default_factory=list)
     # Cached ctypes buffers to avoid per-frame allocations
     kparent_buf: object = None
     collider_buf: object = None
@@ -115,11 +115,15 @@ def sample_blender_wind_fields(scene, depsgraph, target_pos: Vector) -> Tuple[Ve
 def get_effective_wind_direction(scene) -> Vector:
     """Return normalized world wind direction from Wind Arrow Object (if set) or Yaw/Pitch sliders."""
     s = scene.yume_settings
-    if s.wind_object is not None and s.wind_object.name in bpy.data.objects:
-        # SINGLE_ARROW empty points along local +Z
-        d = (s.wind_object.matrix_world.to_3x3() @ Vector((0.0, 0.0, 1.0)))
-        if d.length_squared > 1e-8:
-            return d.normalized()
+    try:
+        wobj = s.wind_object
+        if wobj is not None and wobj.name in bpy.data.objects:
+            # SINGLE_ARROW empty points along local +Z
+            d = (wobj.matrix_world.to_3x3() @ Vector((0.0, 0.0, 1.0)))
+            if d.length_squared > 1e-8:
+                return d.normalized()
+    except ReferenceError:
+        pass
     yaw = math.radians(float(s.wind_yaw))
     pitch = math.radians(float(s.wind_pitch))
     cp = math.cos(pitch)
@@ -135,6 +139,7 @@ class SimulationManager:
         self.last_realtime_tick: float = 0.0
         self.last_frame: Optional[int] = None
         self._is_stepping: bool = False
+        self.is_rendering: bool = False
 
     def mark_all_dirty(self) -> None:
         for st in self.states.values():
@@ -588,26 +593,44 @@ class SimulationManager:
             else:
                 st.saved_base_rotations[pb.name] = (mode, tuple(pb.rotation_euler))
 
-    def restore_base_pose(self, arm_obj) -> None:
+    def restore_base_pose(self, arm_obj, fallback_identity: bool = True) -> None:
         st = self.states.get(arm_obj.name)
-        if not st or not st.saved_base_rotations:
-            return
-        for bname, (mode, vals) in st.saved_base_rotations.items():
-            pb = arm_obj.pose.bones.get(bname)
-            if pb is None:
+        saved = st.saved_base_rotations if st else {}
+        for pb in arm_obj.pose.bones:
+            if not pb.yume_enabled and pb.name not in saved:
                 continue
-            if mode == 'QUATERNION':
-                pb.rotation_quaternion = vals
-            elif mode == 'AXIS_ANGLE':
-                pb.rotation_axis_angle = vals
-            else:
-                pb.rotation_euler = vals
+            if pb.name in saved:
+                mode, vals = saved[pb.name]
+                if mode == 'QUATERNION':
+                    pb.rotation_quaternion = vals
+                elif mode == 'AXIS_ANGLE':
+                    pb.rotation_axis_angle = vals
+                else:
+                    pb.rotation_euler = vals
+            elif fallback_identity:
+                mode = pb.rotation_mode
+                if mode == 'QUATERNION':
+                    pb.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+                elif mode == 'AXIS_ANGLE':
+                    pb.rotation_axis_angle = (0.0, 0.0, 1.0, 0.0)
+                else:
+                    pb.rotation_euler = (0.0, 0.0, 0.0)
+        arm_obj.update_tag(refresh={'DATA'})
 
     def reset_armature(self, scene, depsgraph, arm_obj, restore_pose: bool = True) -> None:
         if restore_pose:
-            self.restore_base_pose(arm_obj)
+            self.restore_base_pose(arm_obj, fallback_identity=True)
+            # Flush Blender pose matrices BEFORE reading bone world poses into Jolt!
+            if bpy.context.view_layer is not None:
+                bpy.context.view_layer.update()
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+
         lib = bridge.load_library()
         st = self.states.get(arm_obj.name)
+        if st is not None:
+            st.sim_origin_offset = Vector((0.0, 0.0, 0.0))
+            st.last_arm_pos = arm_obj.matrix_world.translation.copy()
+
         if lib is None or st is None or not st.world_ptr or not st.bone_names:
             return
 
@@ -723,11 +746,15 @@ class SimulationManager:
                     st.sim_origin_offset += arm_delta * (1.0 - w_inertia)
                 pos_shift = -st.sim_origin_offset
 
-                # Update kinematic scene convex colliders
-                for handle, sobj in st.kinematic_scene_handles:
-                    if sobj is None or sobj.name not in bpy.data.objects:
+                # Update kinematic scene convex colliders (lookup by name to survive delete/undo safely)
+                for handle, sobj_name in st.kinematic_scene_handles:
+                    sobj = bpy.data.objects.get(sobj_name) if isinstance(sobj_name, str) else None
+                    if sobj is None or sobj.name not in scene.objects:
                         continue
-                    pos, rot, _ = sobj.evaluated_get(depsgraph).matrix_world.decompose()
+                    try:
+                        pos, rot, _ = sobj.evaluated_get(depsgraph).matrix_world.decompose()
+                    except ReferenceError:
+                        continue
                     tf = bridge.YumeTransform()
                     self._fill_transform(tf, pos + pos_shift, rot.normalized())
                     lib.yume_world_update_kinematic_convex(st.world_ptr, handle, ctypes.byref(tf), float(dt))
@@ -774,8 +801,9 @@ class SimulationManager:
                     inf = layer_inf.get(pb.yume_layer, 1.0)
                     self._apply_world_rotation_to_pose_bone(obj, pb, world_quats[i], p_wq, influence=inf)
 
-                # Ensure Blender updates pose matrices cleanly for viewport
-                obj.update_tag(refresh={'DATA'})
+                # Ensure Blender updates pose matrices cleanly for viewport (skip during background render)
+                if not self.is_rendering:
+                    obj.update_tag(refresh={'DATA'})
         finally:
             self._is_stepping = False
 
@@ -910,7 +938,9 @@ def mark_all_dirty() -> None:
 
 @bpy.app.handlers.persistent
 def _on_frame_change_post(scene, depsgraph):
-    if _MANAGER.realtime_active:
+    if _MANAGER.realtime_active or _MANAGER.is_rendering:
+        return
+    if hasattr(bpy.app, "is_job_running") and bpy.app.is_job_running('RENDER'):
         return
     if not bridge.is_native_available():
         return
@@ -927,7 +957,10 @@ def _on_frame_change_post(scene, depsgraph):
         or (frame - _MANAGER.last_frame) > 5
     )
     _MANAGER.last_frame = frame
-    _MANAGER.step_scene(scene, depsgraph, dt, sim_time, is_reset=is_reset)
+    try:
+        _MANAGER.step_scene(scene, depsgraph, dt, sim_time, is_reset=is_reset)
+    except ReferenceError:
+        _MANAGER.mark_all_dirty()
 
 
 @bpy.app.handlers.persistent
@@ -935,11 +968,38 @@ def _on_load_pre(_dummy):
     _MANAGER.clear_all()
 
 
+@bpy.app.handlers.persistent
+def _on_undo_redo_post(_dummy):
+    _MANAGER.mark_all_dirty()
+
+
+@bpy.app.handlers.persistent
+def _on_render_init(_scene):
+    _MANAGER.is_rendering = True
+    if _MANAGER.realtime_active:
+        _MANAGER.realtime_active = False
+
+
+@bpy.app.handlers.persistent
+def _on_render_end(_scene):
+    _MANAGER.is_rendering = False
+
+
 def register():
     if _on_frame_change_post not in bpy.app.handlers.frame_change_post:
         bpy.app.handlers.frame_change_post.append(_on_frame_change_post)
     if _on_load_pre not in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.append(_on_load_pre)
+    if _on_undo_redo_post not in bpy.app.handlers.undo_post:
+        bpy.app.handlers.undo_post.append(_on_undo_redo_post)
+    if _on_undo_redo_post not in bpy.app.handlers.redo_post:
+        bpy.app.handlers.redo_post.append(_on_undo_redo_post)
+    if _on_render_init not in bpy.app.handlers.render_init:
+        bpy.app.handlers.render_init.append(_on_render_init)
+    if _on_render_end not in bpy.app.handlers.render_complete:
+        bpy.app.handlers.render_complete.append(_on_render_end)
+    if _on_render_end not in bpy.app.handlers.render_cancel:
+        bpy.app.handlers.render_cancel.append(_on_render_end)
 
 
 def unregister():
@@ -947,4 +1007,14 @@ def unregister():
         bpy.app.handlers.frame_change_post.remove(_on_frame_change_post)
     if _on_load_pre in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.remove(_on_load_pre)
+    if _on_undo_redo_post in bpy.app.handlers.undo_post:
+        bpy.app.handlers.undo_post.remove(_on_undo_redo_post)
+    if _on_undo_redo_post in bpy.app.handlers.redo_post:
+        bpy.app.handlers.redo_post.remove(_on_undo_redo_post)
+    if _on_render_init in bpy.app.handlers.render_init:
+        bpy.app.handlers.render_init.remove(_on_render_init)
+    if _on_render_end in bpy.app.handlers.render_complete:
+        bpy.app.handlers.render_complete.remove(_on_render_end)
+    if _on_render_end in bpy.app.handlers.render_cancel:
+        bpy.app.handlers.render_cancel.remove(_on_render_end)
     _MANAGER.clear_all()
