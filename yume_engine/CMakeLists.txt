@@ -25,6 +25,11 @@ set(DOUBLE_PRECISION OFF CACHE BOOL "" FORCE)
 set(CROSS_PLATFORM_DETERMINISTIC OFF CACHE BOOL "" FORCE)
 set(FLOATING_POINT_EXCEPTIONS_ENABLED OFF CACHE BOOL "" FORCE)
 set(OBJECT_LAYER_BITS 16 CACHE STRING "" FORCE)
+# Disable Jolt 5.6+ GPU compute backends so Windows/Linux/macOS build cleanly without Vulkan SDK / dxc
+set(JPH_USE_DX12 OFF CACHE BOOL "" FORCE)
+set(JPH_USE_VK OFF CACHE BOOL "" FORCE)
+set(JPH_USE_MTL OFF CACHE BOOL "" FORCE)
+set(JPH_USE_CPU_COMPUTE OFF CACHE BOOL "" FORCE)
 
 # Keep x86_64 binaries broadly compatible (no AVX-512/AVX2 requirement)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
@@ -39,7 +44,7 @@ include(FetchContent)
 FetchContent_Declare(
     JoltPhysics
     GIT_REPOSITORY https://github.com/jrouwe/JoltPhysics.git
-    GIT_TAG v5.2.0
+    GIT_TAG v5.7.0
     SOURCE_SUBDIR Build
 )
 FetchContent_MakeAvailable(JoltPhysics)

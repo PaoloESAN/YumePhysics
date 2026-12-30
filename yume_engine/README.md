@@ -6,7 +6,7 @@ Native C++17 physics library (`yume_jolt.dll` / `libyume_jolt.so` / `libyume_jol
 
 Exposes a zero-IPC **C ABI** loaded directly in-process by Blender via `ctypes`, combining:
 
-- **Jolt Physics v5.2.0** (`NarrowPhaseQuery`, `MeshShape`, `ConvexHullShape`, broadphase/narrowphase collision detection) for static scene meshes and animated kinematic convex colliders.
+- **Jolt Physics v5.7.0** (`NarrowPhaseQuery`, `MeshShape`, `ConvexHullShape`, broadphase/narrowphase collision detection) for static scene meshes and animated kinematic convex colliders.
 - **XPBD Bone & Virtual Cloth Solver** for real-time bone chains, relative-velocity inertia follow-through, skirt/cloth ring links, bone-attached colliders (`Sphere`, `Capsule`, `Box`), and infinite floor collision.
 - **Procedural Flow Sway & Deterministic 3D Wind** evaluated natively in C++ with FBM turbulence.
 
@@ -30,5 +30,5 @@ Copy the resulting binary into `yume_physics/lib/`.
 
 ## Credits & Third-Party Licenses
 
-- [**Jolt Physics**](https://github.com/jrouwe/JoltPhysics) by **Jorrit Rouwe** — core rigid-body, convex hull, and mesh collision physics engine, fetched automatically at build time (`v5.2.0`) and licensed under the **MIT License**.
+- [**Jolt Physics**](https://github.com/jrouwe/JoltPhysics) by **Jorrit Rouwe** — core rigid-body, convex hull, and mesh collision physics engine, fetched automatically at build time (`v5.7.0`, CPU-only with GPU/Vulkan compute disabled) and licensed under the **MIT License**.
 - **Yume Engine wrapper & XPBD solver** — licensed under the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`), see the root [LICENSE](../LICENSE).

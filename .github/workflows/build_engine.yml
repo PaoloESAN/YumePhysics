@@ -37,7 +37,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: yume_engine/build/_deps/joltphysics-src
-          key: jolt-v5.2.0-${{ matrix.name }}
+          key: jolt-v5.7.0-${{ matrix.name }}
 
       - name: Configure CMake
         run: cmake -S yume_engine -B yume_engine/build ${{ matrix.cmake_args }}
@@ -72,7 +72,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: yume_engine/build/_deps/joltphysics-src
-          key: jolt-v5.2.0-linux-manylinux228
+          key: jolt-v5.7.0-linux-manylinux228
 
       - name: Configure CMake (GLIBC 2.28 / static libstdc++)
         run: cmake -S yume_engine -B yume_engine/build -DCMAKE_BUILD_TYPE=Release
