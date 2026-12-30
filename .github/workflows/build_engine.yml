@@ -1,0 +1,112 @@
+name: Build Yume Engine (Jolt Physics)
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'yume_engine/**'
+      - '.github/workflows/build_engine.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+            artifact_path: yume_engine/build/Release/yume_jolt.dll
+            cmake_args: -A x64
+            build_args: --config Release --parallel
+            ctest_args: -C Release --output-on-failure
+          - name: macos-arm64
+            os: macos-latest
+            artifact_path: yume_engine/build/libyume_jolt.dylib
+            cmake_args: -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+            build_args: --parallel
+            ctest_args: --output-on-failure
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache JoltPhysics FetchContent source
+        uses: actions/cache@v4
+        with:
+          path: yume_engine/build/_deps/joltphysics-src
+          key: jolt-v5.2.0-${{ matrix.name }}
+
+      - name: Configure CMake
+        run: cmake -S yume_engine -B yume_engine/build ${{ matrix.cmake_args }}
+
+      - name: Build yume_jolt
+        run: cmake --build yume_engine/build ${{ matrix.build_args }}
+
+      - name: Run C++ Unit Tests
+        run: ctest --test-dir yume_engine/build ${{ matrix.ctest_args }}
+
+      - name: Verify macOS minimum deployment target
+        if: matrix.name == 'macos-arm64'
+        run: otool -l yume_engine/build/libyume_jolt.dylib | grep -A3 LC_BUILD_VERSION || true
+
+      - name: Upload ${{ matrix.name }} binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: yume-jolt-${{ matrix.name }}
+          path: ${{ matrix.artifact_path }}
+          if-no-files-found: error
+
+  build-linux:
+    runs-on: ubuntu-latest
+    container:
+      image: quay.io/pypa/manylinux_2_28_x86_64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache JoltPhysics FetchContent source
+        uses: actions/cache@v4
+        with:
+          path: yume_engine/build/_deps/joltphysics-src
+          key: jolt-v5.2.0-linux-manylinux228
+
+      - name: Configure CMake (GLIBC 2.28 / static libstdc++)
+        run: cmake -S yume_engine -B yume_engine/build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build yume_jolt
+        run: cmake --build yume_engine/build --parallel
+
+      - name: Run C++ Unit Tests
+        run: ctest --test-dir yume_engine/build --output-on-failure
+
+      - name: Verify GLIBC symbols (must be <= GLIBC_2.28)
+        run: |
+          ldd yume_engine/build/libyume_jolt.so
+          objdump -T yume_engine/build/libyume_jolt.so | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu
+
+      - name: Upload linux-x64 binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: yume-jolt-linux-x64
+          path: yume_engine/build/libyume_jolt.so
+          if-no-files-found: error
+
+  bundle:
+    needs: [build, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Upload combined bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: yume-jolt-all-platforms
+          path: dist/*

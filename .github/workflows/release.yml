@@ -23,7 +23,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF_NAME}"
           else
-            VER=$(grep -E '^version\s*=' blender_manifest.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+            VER=$(grep -E '^version\s*=' yume_physics/blender_manifest.toml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
             TAG="v${VER:-1.0.0}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
@@ -32,25 +32,19 @@ jobs:
       - name: Package Blender extension zip
         shell: bash
         run: |
-          STAGE="_release_stage/YumePhysics"
+          STAGE="_release_stage/yume_physics"
           rm -rf _release_stage
           mkdir -p "$STAGE"
 
-          cp -f __init__.py auto_detect.py bridge.py colliders.py compat.py \
-                operators.py presets.py properties.py simulation.py ui.py \
-                visualizer.py blender_manifest.toml README.md "$STAGE/"
+          cp -r yume_physics/* "$STAGE/"
           if [ -f LICENSE ]; then cp -f LICENSE "$STAGE/"; fi
-
-          if [ -d lib ]; then
-            mkdir -p "$STAGE/lib"
-            cp -r lib/* "$STAGE/lib/"
-          fi
+          if [ -f README.md ]; then cp -f README.md "$STAGE/"; fi
 
           # Strip any stray Python cache files
           find "$STAGE" -name "__pycache__" -type d -exec rm -rf {} +
           find "$STAGE" -name "*.pyc" -o -name "*.pyo" -delete
 
-          (cd _release_stage && zip -r "../${{ steps.meta.outputs.zip_name }}" YumePhysics)
+          (cd _release_stage && zip -r "../${{ steps.meta.outputs.zip_name }}" yume_physics)
           rm -rf _release_stage
           ls -lh "${{ steps.meta.outputs.zip_name }}"
 

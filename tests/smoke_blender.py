@@ -5,13 +5,13 @@ from pathlib import Path
 import bpy
 from mathutils import Vector
 
-# Allow importing YumePhysics directly from its parent folder
-addon_parent = str(Path(__file__).resolve().parents[2])
+# Allow importing yume_physics directly from the repository root
+addon_parent = str(Path(__file__).resolve().parents[1])
 if addon_parent not in sys.path:
     sys.path.insert(0, addon_parent)
 
-import YumePhysics
-from YumePhysics import auto_detect, bridge, colliders, presets, simulation, ui
+import yume_physics
+from yume_physics import auto_detect, bridge, colliders, presets, simulation, ui
 
 
 def _assert_no_nan_bones(arm_obj, label: str):
@@ -147,7 +147,7 @@ def run_smoke():
     print(f"[SMOKE] Blender {bpy.app.version_string}")
 
     # 1. Register addon cleanly & check UI classes
-    YumePhysics.register()
+    yume_physics.register()
     assert hasattr(bpy.types.Scene, "yume_settings")
     assert hasattr(bpy.types.Armature, "yume_layers")
     assert hasattr(bpy.types.PoseBone, "yume_enabled")
@@ -198,7 +198,7 @@ def run_smoke():
 
     if not bridge.is_native_available():
         print(f"[SMOKE] Native DLL unavailable: {bridge.get_load_error()}")
-        YumePhysics.unregister()
+        yume_physics.unregister()
         print("[SMOKE] PYTHON-ONLY CHECKS PASSED")
         return
 
@@ -302,7 +302,7 @@ def run_smoke():
     print(f"[SMOKE] 9/9 Safe Bake + Seamless Loop Bake PASSED (loop_diff={loop_diff:.4f} deg)")
 
     # Clean unregister
-    YumePhysics.unregister()
+    yume_physics.unregister()
     print("[SMOKE] ALL 9 CHECKS PASSED")
 
 

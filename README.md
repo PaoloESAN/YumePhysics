@@ -1,6 +1,6 @@
 # Yume Physics
 
-Fast, lightweight bone physics add-on for **Blender 4.1+ and 5.x**, powered by [**Jolt Physics**](https://github.com/jrouwe/joltphysics) (native in-process C library, zero IPC).
+Fast, lightweight bone physics add-on for **Blender 4.1+ and 5.x**, powered by [**Jolt Physics**](https://github.com/jrouwe/joltphysics)
 
 ## Features
 
