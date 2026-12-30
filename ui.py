@@ -18,13 +18,12 @@ class YUME_UL_layers(bpy.types.UIList):
         right.alignment = 'RIGHT'
 
         badges = []
-        if item.use_physics:
-            badges.append("P")
         if item.use_flow:
             badges.append("F")
         if item.use_collisions:
             badges.append("C")
-        right.label(text=f"({count}) {'/'.join(badges)}")
+        suffix = f" {'/'.join(badges)}" if badges else ""
+        right.label(text=f"({count}){suffix}")
 
         op = right.operator("yume.layer_select_bones", text="", icon='RESTRICT_SELECT_OFF', emboss=False)
         op.layer_name = item.name
@@ -36,7 +35,6 @@ class YUME_UL_bone_colliders(bpy.types.UIList):
         row.prop(item, "enabled", text="")
         shape_icon = 'MESH_UVSPHERE' if item.shape_type == 'SPHERE' else ('MESH_CUBE' if item.shape_type == 'BOX' else 'MESH_CAPSULE')
         row.label(text=item.bone_name or item.name, icon=shape_icon)
-        row.label(text=f"G{item.collision_group}")
 
 
 class YUME_UL_scene_colliders(bpy.types.UIList):
@@ -161,9 +159,8 @@ class VIEW3D_PT_yume_layers(bpy.types.Panel):
         idx = max(0, min(len(arm_data.yume_layers) - 1, arm_data.yume_layer_index))
         layer = arm_data.yume_layers[idx]
 
-        # Independent Module Toggles + Layer Influence
+        # Optional Module Toggles (Physics is always active on enabled layers) + Layer Influence
         mod_row = layout.row(align=True)
-        mod_row.prop(layer, "use_physics", text="Physics", toggle=True, icon='PHYSICS')
         mod_row.prop(layer, "use_flow", text="Flow", toggle=True, icon='FORCE_HARMONIC')
         mod_row.prop(layer, "use_collisions", text="Collisions", toggle=True, icon='MOD_PHYSICS')
         layout.prop(layer, "influence", slider=True)
@@ -193,27 +190,26 @@ class VIEW3D_PT_yume_layers(bpy.types.Panel):
             pr_box.operator("yume.save_preset", text="Save Current as Preset", icon='ADD')
 
         # --- Collapsible: Physics (collapsed by default) ---
-        if layer.use_physics:
-            body = _draw_collapsible(
-                layout, "yume_layer_physics", settings, "ui_show_physics",
-                "Physics", 'PHYSICS', default_closed=True,
-            )
-            if body is not None:
-                pbox = body.box()
-                col = pbox.column(align=True)
-                col.prop(layer, "stiffness", slider=True)
-                col.prop(layer, "damping", slider=True)
-                col.prop(layer, "gravity_scale", slider=True)
+        body = _draw_collapsible(
+            layout, "yume_layer_physics", settings, "ui_show_physics",
+            "Physics", 'PHYSICS', default_closed=True,
+        )
+        if body is not None:
+            pbox = body.box()
+            col = pbox.column(align=True)
+            col.prop(layer, "stiffness", slider=True)
+            col.prop(layer, "damping", slider=True)
+            col.prop(layer, "gravity_scale", slider=True)
 
-                if adv:
-                    col.separator()
-                    col.prop(layer, "mass")
-                    col.prop(layer, "air_drag")
-                    col.prop(layer, "chain_falloff")
-                    col.prop(layer, "swing_limit")
-                    col.prop(layer, "twist_limit")
-                    col.prop(layer, "wind_influence")
-                    col.prop(layer, "wind_phase")
+            if adv:
+                col.separator()
+                col.prop(layer, "mass")
+                col.prop(layer, "air_drag")
+                col.prop(layer, "chain_falloff")
+                col.prop(layer, "swing_limit")
+                col.prop(layer, "twist_limit")
+                col.prop(layer, "wind_influence")
+                col.prop(layer, "wind_phase")
 
         # --- Collapsible: Flow (collapsed by default) ---
         if layer.use_flow:
