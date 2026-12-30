@@ -138,12 +138,30 @@ _BODY_SKIP_KEYWORDS = (
 )
 
 
-def auto_detect_body_colliders(arm_obj) -> List[str]:
+def auto_detect_body_colliders(
+    arm_obj,
+    use_torso: bool = True,
+    use_legs: bool = True,
+    use_arms: bool = True,
+    use_head: bool = True,
+) -> List[str]:
     """Automatically find main body deform bones (preferring DEF-* for IK/FK rigs) and fit colliders to the real skin mesh.
 
     Returns list of collider bone names (safe against Blender CollectionProperty reallocation).
     """
     if not arm_obj or arm_obj.type != 'ARMATURE':
+        return []
+
+    allowed_groups = set()
+    if use_torso:
+        allowed_groups.add(1)
+    if use_legs:
+        allowed_groups.add(2)
+    if use_arms:
+        allowed_groups.add(3)
+    if use_head:
+        allowed_groups.add(4)
+    if not allowed_groups:
         return []
 
     meshes = _get_skinned_meshes(arm_obj)
@@ -165,6 +183,8 @@ def auto_detect_body_colliders(arm_obj) -> List[str]:
         if pb.length < 0.04:
             continue
         if nl in ("def-spine", "spine", "hips", "pelvis"):
+            continue
+        if infer_collider_group_for_bone(pb) not in allowed_groups:
             continue
 
         add_bone_collider(arm_obj, pb, meshes=meshes, update_existing=True)
@@ -500,19 +520,24 @@ def extract_mesh_vertices_local(obj, depsgraph) -> List[float]:
         ob_eval.to_mesh_clear()
 
 
-def upload_scene_colliders_to_world(lib, world_ptr, scene, depsgraph) -> List[Tuple[int, object]]:
-    """Upload static meshes and kinematic convex hulls to Jolt. Returns list of (handle, obj) for kinematic ones."""
+def upload_scene_colliders_to_world(lib, world_ptr, scene, depsgraph) -> List[Tuple[int, str]]:
+    """Upload static meshes and kinematic convex hulls to Jolt. Returns list of (handle, obj_name) for kinematic ones."""
     lib.yume_world_clear_scene_colliders(world_ptr)
-    kinematic_handles: List[Tuple[int, object]] = []
+    kinematic_handles: List[Tuple[int, str]] = []
     settings = scene.yume_settings
 
     for item in settings.scene_colliders:
-        if not item.enabled or item.obj is None or item.obj.type != 'MESH':
+        try:
+            obj = item.obj
+            if not item.enabled or obj is None or obj.type != 'MESH':
+                continue
+            obj_name = obj.name
+        except ReferenceError:
             continue
         group_bit = 1 << max(0, min(15, item.collision_group - 1))
 
         if item.mode == 'STATIC_MESH':
-            verts, indices = extract_mesh_triangles_world(item.obj, depsgraph)
+            verts, indices = extract_mesh_triangles_world(obj, depsgraph)
             if len(verts) >= 9 and len(indices) >= 3:
                 v_arr = (ctypes.c_float * len(verts))(*verts)
                 i_arr = (ctypes.c_uint32 * len(indices))(*indices)
@@ -521,10 +546,10 @@ def upload_scene_colliders_to_world(lib, world_ptr, scene, depsgraph) -> List[Tu
                     float(item.friction), float(item.restitution), int(group_bit),
                 )
         else:
-            verts = extract_mesh_vertices_local(item.obj, depsgraph)
+            verts = extract_mesh_vertices_local(obj, depsgraph)
             if len(verts) >= 12:
                 v_arr = (ctypes.c_float * len(verts))(*verts)
-                pos, rot, _ = item.obj.evaluated_get(depsgraph).matrix_world.decompose()
+                pos, rot, _ = obj.evaluated_get(depsgraph).matrix_world.decompose()
                 tf = bridge.YumeTransform()
                 tf.pos[0], tf.pos[1], tf.pos[2] = pos.x, pos.y, pos.z
                 tf.rot[0], tf.rot[1], tf.rot[2], tf.rot[3] = rot.x, rot.y, rot.z, rot.w
@@ -533,6 +558,6 @@ def upload_scene_colliders_to_world(lib, world_ptr, scene, depsgraph) -> List[Tu
                     float(item.friction), float(item.restitution), int(group_bit),
                 )
                 if handle >= 0:
-                    kinematic_handles.append((handle, item.obj))
+                    kinematic_handles.append((handle, obj_name))
 
     return kinematic_handles
