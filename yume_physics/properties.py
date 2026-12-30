@@ -373,8 +373,8 @@ class YUME_SceneSettings(bpy.types.PropertyGroup):
 
     # Global wind / Blender force fields
     use_blender_wind: BoolProperty(
-        name="Use Blender Force Fields", default=True,
-        description="Automatically react to Blender Force Fields (Wind, Turbulence, Vortex, Radial Force)",
+        name="Use Blender Force Fields", default=False,
+        description="React to Blender Force Fields (Wind, Turbulence, Vortex, Radial Force)",
         update=_mark_dirty,
     )
     blender_wind_scale: FloatProperty(
@@ -424,6 +424,8 @@ class YUME_SceneSettings(bpy.types.PropertyGroup):
     ui_show_physics: BoolProperty(name="Physics", default=False)
     ui_show_flow: BoolProperty(name="Flow", default=False)
     ui_show_layer_col: BoolProperty(name="Layer Collisions", default=False)
+    ui_show_col_settings: BoolProperty(name="Collider Settings", default=False)
+    ui_show_scene_cols: BoolProperty(name="Scene Object Colliders", default=False)
 
     # UI & Viewport helpers
     show_advanced: BoolProperty(

@@ -7,6 +7,13 @@ from mathutils import Vector
 from . import auto_detect, bridge, colliders, compat, presets, simulation
 
 
+def _redraw_view3d(context) -> None:
+    if getattr(context, "screen", None):
+        for area in context.screen.areas:
+            if area.type == 'VIEW_3D':
+                area.tag_redraw()
+
+
 def _get_selected_pose_bones(context):
     arm_obj = context.active_object
     if not arm_obj or arm_obj.type != 'ARMATURE':
@@ -31,20 +38,54 @@ def _collect_subtree(root_pb):
     return out
 
 
+_LAYER_CATEGORY_ITEMS = [
+    ('Hair', "Hair", "Natural Hair preset", 'STRANDS', 0),
+    ('Skirt', "Skirt", "Natural Skirt preset with cloth links & collisions", 'MOD_CLOTH', 1),
+    ('Clothes', "Clothes", "Sleeves, ribbons, capes & coats", 'MOD_CLOTH', 2),
+    ('Chest', "Chest", "Subtle / Natural chest physics (zero gravity, no torso self-push)", 'META_BALL', 3),
+    ('Tail', "Tail", "Fluffy Tail preset", 'OUTLINER_OB_ARMATURE', 4),
+    ('Ears', "Ears", "Soft Ears preset (upright, zero gravity)", 'SOUND', 5),
+    ('Accessories', "Accessories", "Charms, pendants, bells & wings", 'GROUP_BONE', 6),
+    ('CUSTOM', "Custom Name...", "Enter a custom layer name", 'GREASEPENCIL', 7),
+]
+
+_CATEGORY_DEFAULT_PRESETS = {
+    "Hair": "Natural Hair",
+    "Skirt": "Natural Skirt",
+    "Clothes": "Sleeves / Ribbons",
+    "Chest": "Subtle / Natural",
+    "Tail": "Fluffy Tail",
+    "Ears": "Soft Ears",
+    "Accessories": "Light Charm",
+}
+
+
 class YUME_OT_apply_physics(bpy.types.Operator):
     bl_idname = "yume.apply_physics"
     bl_label = "Apply Physics"
-    bl_description = "Enable Yume Physics on selected bones (Physics ON by default)"
+    bl_description = "Enable Yume Physics on selected pose bones"
     bl_options = {'REGISTER', 'UNDO'}
 
-    layer_name: StringProperty(name="Layer", default="Main")
+    layer_category: EnumProperty(name="Category", items=_LAYER_CATEGORY_ITEMS, default='Hair')
+    layer_name: StringProperty(name="Custom Name", default="Main")
 
     def invoke(self, context, event):
         arm = context.active_object
         if arm and arm.type == 'ARMATURE' and len(arm.data.yume_layers) > 0:
             idx = max(0, min(len(arm.data.yume_layers) - 1, arm.data.yume_layer_index))
-            self.layer_name = arm.data.yume_layers[idx].name
-        return context.window_manager.invoke_props_dialog(self, width=260)
+            active_name = arm.data.yume_layers[idx].name
+            if active_name in _CATEGORY_DEFAULT_PRESETS:
+                self.layer_category = active_name
+            else:
+                self.layer_category = 'CUSTOM'
+                self.layer_name = active_name
+        return context.window_manager.invoke_props_dialog(self, width=280)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.prop(self, "layer_category", text="Category")
+        if self.layer_category == 'CUSTOM':
+            layout.prop(self, "layer_name", text="Name")
 
     def execute(self, context):
         arm = context.active_object
@@ -53,13 +94,20 @@ class YUME_OT_apply_physics(bpy.types.Operator):
             self.report({'WARNING'}, "Select one or more pose bones first")
             return {'CANCELLED'}
 
-        lname = self.layer_name.strip() or "Main"
-        auto_detect.ensure_layer(arm, lname)
+        if self.layer_category == 'CUSTOM':
+            lname = self.layer_name.strip() or "Main"
+            preset_key = ""
+        else:
+            lname = self.layer_category
+            preset_key = _CATEGORY_DEFAULT_PRESETS.get(lname, "")
+
+        auto_detect.ensure_layer(arm, lname, preset_key=preset_key)
         for pb in bones:
             pb.yume_enabled = True
             pb.yume_layer = lname
 
         simulation.mark_all_dirty()
+        _redraw_view3d(context)
         self.report({'INFO'}, f"Applied Yume Physics to {len(bones)} bone(s) in '{lname}'")
         return {'FINISHED'}
 
@@ -70,15 +118,28 @@ class YUME_OT_setup_chain(bpy.types.Operator):
     bl_description = "Apply Yume Physics to entire bone chain(s) starting from selected root bone(s)"
     bl_options = {'REGISTER', 'UNDO'}
 
-    layer_name: StringProperty(name="Layer", default="Hair")
+    layer_category: EnumProperty(name="Category", items=_LAYER_CATEGORY_ITEMS, default='Hair')
+    layer_name: StringProperty(name="Custom Name", default="Main")
     include_branches: BoolProperty(name="Include Branches", default=True)
 
     def invoke(self, context, event):
         arm = context.active_object
         if arm and arm.type == 'ARMATURE' and len(arm.data.yume_layers) > 0:
             idx = max(0, min(len(arm.data.yume_layers) - 1, arm.data.yume_layer_index))
-            self.layer_name = arm.data.yume_layers[idx].name
+            active_name = arm.data.yume_layers[idx].name
+            if active_name in _CATEGORY_DEFAULT_PRESETS:
+                self.layer_category = active_name
+            else:
+                self.layer_category = 'CUSTOM'
+                self.layer_name = active_name
         return context.window_manager.invoke_props_dialog(self, width=280)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.prop(self, "layer_category", text="Category")
+        if self.layer_category == 'CUSTOM':
+            layout.prop(self, "layer_name", text="Name")
+        layout.prop(self, "include_branches")
 
     def execute(self, context):
         arm = context.active_object
@@ -87,8 +148,14 @@ class YUME_OT_setup_chain(bpy.types.Operator):
             self.report({'WARNING'}, "Select the root bone(s) of your chain")
             return {'CANCELLED'}
 
-        lname = self.layer_name.strip() or "Main"
-        auto_detect.ensure_layer(arm, lname)
+        if self.layer_category == 'CUSTOM':
+            lname = self.layer_name.strip() or "Main"
+            preset_key = ""
+        else:
+            lname = self.layer_category
+            preset_key = _CATEGORY_DEFAULT_PRESETS.get(lname, "")
+
+        auto_detect.ensure_layer(arm, lname, preset_key=preset_key)
 
         applied = set()
         for r in roots:
@@ -99,6 +166,7 @@ class YUME_OT_setup_chain(bpy.types.Operator):
                 applied.add(pb.name)
 
         simulation.mark_all_dirty()
+        _redraw_view3d(context)
         self.report({'INFO'}, f"Chain setup: {len(applied)} bone(s) added to '{lname}'")
         return {'FINISHED'}
 
@@ -174,6 +242,7 @@ class YUME_OT_auto_detect_rig(bpy.types.Operator):
                     total += 1
 
         simulation.mark_all_dirty()
+        _redraw_view3d(context)
         self.report({'INFO'}, f"Auto-detected and enabled {total} bone(s)")
         return {'FINISHED'}
 
@@ -189,6 +258,7 @@ class YUME_OT_remove_selected(bpy.types.Operator):
         for pb in bones:
             pb.yume_enabled = False
         simulation.mark_all_dirty()
+        _redraw_view3d(context)
         return {'FINISHED'}
 
 
@@ -208,6 +278,7 @@ class YUME_OT_remove_all(bpy.types.Operator):
         arm.data.yume_layers.clear()
         arm.data.yume_layer_index = 0
         simulation.mark_all_dirty()
+        _redraw_view3d(context)
         return {'FINISHED'}
 
 
@@ -242,6 +313,7 @@ class YUME_OT_layer_remove(bpy.types.Operator):
         arm.data.yume_layers.remove(idx)
         arm.data.yume_layer_index = max(0, min(idx, len(arm.data.yume_layers) - 1))
         simulation.mark_all_dirty()
+        _redraw_view3d(context)
         return {'FINISHED'}
 
 
@@ -263,22 +335,46 @@ class YUME_OT_layer_select_bones(bpy.types.Operator):
 
 class YUME_OT_collider_autogen(bpy.types.Operator):
     bl_idname = "yume.collider_autogen"
-    bl_label = "From Selected Bones"
-    bl_description = "Generate fitted primitive colliders on all selected pose bones"
+    bl_label = "Add Bone Collider"
+    bl_description = "Add fitted collider(s) on selected pose bones, or select the existing collider if already added"
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
         arm = context.active_object
-        bones = _get_selected_pose_bones(context)
-        if not arm or arm.type != 'ARMATURE' or not bones:
-            self.report({'WARNING'}, "Select body bones (head, chest, arms, thighs...) in Pose Mode")
+        if not arm or arm.type != 'ARMATURE':
+            self.report({'WARNING'}, "Select an Armature in Pose Mode first")
             return {'CANCELLED'}
+        bones = _get_selected_pose_bones(context)
+        if not bones and context.active_pose_bone is not None:
+            bones = [context.active_pose_bone]
+        if not bones:
+            self.report({'WARNING'}, "Select one or more pose bones first")
+            return {'CANCELLED'}
+
+        added = 0
+        last_idx = arm.data.yume_collider_index
         for pb in bones:
-            colliders.add_bone_collider(arm, pb)
-        for layer in arm.data.yume_layers:
-            layer.use_collisions = True
-        simulation.mark_all_dirty()
-        self.report({'INFO'}, f"Generated colliders for {len(bones)} bone(s) and enabled Collisions on layers")
+            found_idx = -1
+            for idx, c in enumerate(arm.data.yume_colliders):
+                if c.bone_name == pb.name:
+                    found_idx = idx
+                    break
+            if found_idx >= 0:
+                last_idx = found_idx
+            else:
+                colliders.add_bone_collider(arm, pb)
+                last_idx = len(arm.data.yume_colliders) - 1
+                added += 1
+
+        arm.data.yume_collider_index = max(0, min(last_idx, len(arm.data.yume_colliders) - 1))
+        if added > 0:
+            for layer in arm.data.yume_layers:
+                layer.use_collisions = True
+            simulation.mark_all_dirty()
+            self.report({'INFO'}, f"Added {added} bone collider(s)")
+        else:
+            self.report({'INFO'}, f"Selected existing collider for '{bones[-1].name}'")
+        _redraw_view3d(context)
         return {'FINISHED'}
 
 
@@ -324,6 +420,7 @@ class YUME_OT_collider_autodetect_body(bpy.types.Operator):
             for layer in arm.data.yume_layers:
                 layer.use_collisions = True
         simulation.mark_all_dirty()
+        _redraw_view3d(context)
         if not created:
             self.report({'WARNING'}, "No matching body bones detected for selected regions")
             return {'CANCELLED'}
@@ -374,6 +471,7 @@ class YUME_OT_collider_remove(bpy.types.Operator):
         arm.data.yume_colliders.remove(idx)
         arm.data.yume_collider_index = max(0, min(idx, len(arm.data.yume_colliders) - 1))
         simulation.mark_all_dirty()
+        _redraw_view3d(context)
         return {'FINISHED'}
 
 
@@ -390,6 +488,7 @@ class YUME_OT_collider_clear_all(bpy.types.Operator):
         arm.data.yume_colliders.clear()
         arm.data.yume_collider_index = 0
         simulation.mark_all_dirty()
+        _redraw_view3d(context)
         return {'FINISHED'}
 
 

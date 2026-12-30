@@ -90,28 +90,31 @@ class VIEW3D_PT_yume_main(bpy.types.Panel):
             layout.label(text="Select an Armature", icon='INFO')
             return
 
-        # Auto-Detect grouped box
+        # --- Auto-Detect ---
         auto_box = layout.box()
         auto_box.label(text="Auto-Detect", icon='SHADERFX')
         col_auto = auto_box.column(align=True)
-        col_auto.operator("yume.auto_detect_rig", text="Auto-Detect Rig (Hair/Skirt/...)", icon='SHADERFX')
-        col_auto.operator("yume.collider_autodetect_body", text="Auto-Detect Body Colliders", icon='MOD_PHYSICS')
+        col_auto.operator("yume.auto_detect_rig", text="Auto-Detect Rig", icon='SHADERFX')
+        col_auto.operator("yume.collider_autodetect_body", text="Auto-Detect Colliders", icon='MOD_PHYSICS')
 
-        # Manual 1-click setup + remove (Pose Mode / Rig)
-        col_ops = layout.column(align=True)
+        # --- Manual Setup ---
+        man_box = layout.box()
+        man_box.label(text="Manual Setup", icon='BONE_DATA')
+        col_ops = man_box.column(align=True)
         if context.mode == 'POSE':
             row_setup = col_ops.row(align=True)
             row_setup.operator("yume.apply_physics", text="Apply Physics", icon='PHYSICS')
             row_setup.operator("yume.setup_chain", text="Setup Chain", icon='LINKED')
-
         row_rm = col_ops.row(align=True)
         if context.mode == 'POSE':
             row_rm.operator("yume.remove_selected", text="Remove Selected", icon='X')
         row_rm.operator("yume.remove_all", text="Clear Rig", icon='TRASH')
 
-        row_bake = layout.row(align=True)
-        row_bake.operator("yume.bake", text="Bake to Keyframes", icon='ACTION_TWEAK')
-        row_bake.prop(settings, "bake_loop", text="Loop", toggle=True, icon='LOOP_FORWARDS')
+        # --- Bake ---
+        bake_box = layout.box()
+        split_bake = bake_box.split(factor=0.70, align=True)
+        split_bake.operator("yume.bake", text="Bake to Keyframes", icon='ACTION_TWEAK')
+        split_bake.prop(settings, "bake_loop", text="Loop", toggle=True, icon='LOOP_FORWARDS')
 
 
 def _draw_collapsible(layout, panel_id: str, settings, prop_name: str, title: str, icon: str, default_closed: bool = True):
@@ -277,7 +280,7 @@ class VIEW3D_PT_yume_layers(bpy.types.Panel):
 
 
 class VIEW3D_PT_yume_colliders(bpy.types.Panel):
-    bl_label = "Collisions (Rig, Floor & Scene)"
+    bl_label = "Collisions (Rig & Scene)"
     bl_idname = "VIEW3D_PT_yume_colliders"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
@@ -290,17 +293,6 @@ class VIEW3D_PT_yume_colliders(bpy.types.Panel):
         adv = settings.show_advanced
         obj = context.active_object
 
-        # Floor Collider
-        fbox = layout.box()
-        row = fbox.row(align=True)
-        row.prop(settings, "floor_enabled", icon='MESH_GRID')
-        if settings.floor_enabled:
-            col = fbox.column(align=True)
-            col.prop(settings, "floor_z")
-            if adv:
-                col.prop(settings, "floor_friction", slider=True)
-                col.prop(settings, "floor_restitution", slider=True)
-
         # Rig Bone Colliders
         if obj and obj.type == 'ARMATURE':
             arm_data = obj.data
@@ -312,53 +304,63 @@ class VIEW3D_PT_yume_colliders(bpy.types.Panel):
 
             bbox = layout.box()
             bbox.label(text="Rig Bone Colliders", icon='BONE_DATA')
-            row_auto = bbox.row(align=True)
-            row_auto.operator("yume.collider_autodetect_body", text="Auto-Detect Body", icon='SHADERFX')
-            row_auto.operator("yume.collider_clear_all", text="", icon='TRASH')
+            row_col = bbox.row(align=True)
+            row_col.operator("yume.collider_autogen", text="Add", icon='ADD')
+            row_col.operator("yume.collider_remove", text="Remove", icon='REMOVE')
+            row_col.operator("yume.collider_clear_all", text="", icon='TRASH')
 
-            row_btn = bbox.row(align=True)
-            row_btn.operator("yume.collider_pick_active", text="Pick Bone", icon='EYEDROPPER')
-            row_btn.operator("yume.collider_autogen", text="From Selected", icon='ADD')
-            row_btn.operator("yume.collider_mirror", text="Mirror", icon='MOD_MIRROR')
-            row_btn.operator("yume.collider_remove", text="", icon='REMOVE')
+            list_rows = 3 if len(arm_data.yume_colliders) > 0 else 2
+            bbox.template_list("YUME_UL_bone_colliders", "", arm_data, "yume_colliders", arm_data, "yume_collider_index", rows=list_rows)
 
-            bbox.template_list("YUME_UL_bone_colliders", "", arm_data, "yume_colliders", arm_data, "yume_collider_index", rows=3)
+            # Collapsible Collider Settings (collapsed by default to keep panel clean)
             if len(arm_data.yume_colliders) > 0:
                 cidx = max(0, min(len(arm_data.yume_colliders) - 1, arm_data.yume_collider_index))
                 c = arm_data.yume_colliders[cidx]
-                col = bbox.column(align=True)
-                col.prop(c, "shape_type")
-                if c.shape_type == 'BOX':
-                    col.prop(c, "box_extents")
-                else:
-                    col.prop(c, "radius")
-                    if c.shape_type == 'CAPSULE':
-                        col.prop(c, "length")
-                col.prop(c, "offset")
+                c_body = _draw_collapsible(
+                    bbox, "yume_collider_settings", settings, "ui_show_col_settings",
+                    "Collider Settings", 'PREFERENCES', default_closed=True,
+                )
+                if c_body is not None:
+                    col = c_body.column(align=True)
+                    col.prop(c, "shape_type")
+                    if c.shape_type == 'BOX':
+                        col.prop(c, "box_extents")
+                    else:
+                        col.prop(c, "radius")
+                        if c.shape_type == 'CAPSULE':
+                            col.prop(c, "length")
+                    col.prop(c, "offset")
+                    if adv:
+                        col.prop(c, "rotation_offset")
+                        col.prop(c, "friction", slider=True)
+                        col.prop(c, "restitution", slider=True)
+                        col.prop(c, "collision_group")
+
+        # Collapsible Scene Object Colliders (collapsed by default)
+        sc_count = len(settings.scene_colliders)
+        sc_title = f"Scene Colliders ({sc_count})" if sc_count > 0 else "Scene Colliders"
+        s_body = _draw_collapsible(
+            layout, "yume_scene_colliders", settings, "ui_show_scene_cols",
+            sc_title, 'OBJECT_DATA', default_closed=True,
+        )
+        if s_body is not None:
+            sbox = s_body.box()
+            row_s = sbox.row(align=True)
+            row_s.operator("yume.spawn_collision_box", text="Spawn Box", icon='MESH_CUBE')
+            row_s.operator("yume.scene_collider_add", text="Add Selected", icon='ADD')
+            row_s.operator("yume.scene_collider_remove", text="", icon='REMOVE')
+
+            s_rows = 3 if sc_count > 0 else 2
+            sbox.template_list("YUME_UL_scene_colliders", "", settings, "scene_colliders", settings, "scene_collider_index", rows=s_rows)
+            if sc_count > 0:
+                sidx = max(0, min(sc_count - 1, settings.scene_collider_index))
+                sc = settings.scene_colliders[sidx]
+                col = sbox.column(align=True)
+                col.prop(sc, "mode")
                 if adv:
-                    col.prop(c, "rotation_offset")
-                    col.prop(c, "friction", slider=True)
-                    col.prop(c, "restitution", slider=True)
-                    col.prop(c, "collision_group")
-
-        # Scene Object Colliders
-        sbox = layout.box()
-        sbox.label(text="Scene Object Colliders", icon='OBJECT_DATA')
-        row_s = sbox.row(align=True)
-        row_s.operator("yume.spawn_collision_box", text="Spawn Box", icon='MESH_CUBE')
-        row_s.operator("yume.scene_collider_add", text="Add Selected", icon='ADD')
-        row_s.operator("yume.scene_collider_remove", text="", icon='REMOVE')
-
-        sbox.template_list("YUME_UL_scene_colliders", "", settings, "scene_colliders", settings, "scene_collider_index", rows=3)
-        if len(settings.scene_colliders) > 0:
-            sidx = max(0, min(len(settings.scene_colliders) - 1, settings.scene_collider_index))
-            sc = settings.scene_colliders[sidx]
-            col = sbox.column(align=True)
-            col.prop(sc, "mode")
-            if adv:
-                col.prop(sc, "friction", slider=True)
-                col.prop(sc, "restitution", slider=True)
-                col.prop(sc, "collision_group")
+                    col.prop(sc, "friction", slider=True)
+                    col.prop(sc, "restitution", slider=True)
+                    col.prop(sc, "collision_group")
 
 
 class VIEW3D_PT_yume_environment(bpy.types.Panel):

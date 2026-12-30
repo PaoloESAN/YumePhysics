@@ -19,6 +19,7 @@ class ArmatureSimState:
     bone_parent_ids: List[int] = field(default_factory=list)
     collider_indices: List[int] = field(default_factory=list)
     kinematic_scene_handles: List[Tuple[int, str]] = field(default_factory=list)
+    scene_collider_sig: Tuple = ()
     # Cached ctypes buffers to avoid per-frame allocations
     kparent_buf: object = None
     collider_buf: object = None
@@ -309,6 +310,7 @@ class SimulationManager:
         st.kinematic_scene_handles = colliders.upload_scene_colliders_to_world(
             lib, st.world_ptr, scene, depsgraph
         )
+        st.scene_collider_sig = self._compute_scene_collider_sig(scene, depsgraph)
 
         bone_count = len(ordered)
         bone_descs = (bridge.YumeBoneDesc * bone_count)()
@@ -658,6 +660,30 @@ class SimulationManager:
             st.collider_buf if col_count > 0 else None,
         )
 
+    def _compute_scene_collider_sig(self, scene, depsgraph) -> Tuple:
+        """Compact signature of scene colliders to detect live scale/static-move/delete changes."""
+        sig = []
+        s = getattr(scene, "yume_settings", None)
+        if s is None:
+            return ()
+        for item in s.scene_colliders:
+            try:
+                obj = item.obj
+                if not item.enabled or obj is None or obj.type != 'MESH' or obj.name not in scene.objects:
+                    continue
+                eval_obj = obj.evaluated_get(depsgraph) if depsgraph is not None else obj
+                pos, rot, scl = eval_obj.matrix_world.decompose()
+                scl_t = (round(scl.x, 4), round(scl.y, 4), round(scl.z, 4))
+                if item.mode == 'STATIC_MESH':
+                    pos_t = (round(pos.x, 4), round(pos.y, 4), round(pos.z, 4))
+                    rot_t = (round(rot.w, 4), round(rot.x, 4), round(rot.y, 4), round(rot.z, 4))
+                    sig.append((obj.name, item.mode, pos_t, rot_t, scl_t, round(item.friction, 3), int(item.collision_group)))
+                else:
+                    sig.append((obj.name, item.mode, scl_t, round(item.friction, 3), int(item.collision_group)))
+            except ReferenceError:
+                continue
+        return tuple(sig)
+
     def _apply_world_rotation_to_pose_bone(
         self, arm_obj, pb, world_rot: Quaternion, parent_world_rot: Optional[Quaternion] = None, influence: float = 1.0
     ) -> None:
@@ -745,6 +771,14 @@ class SimulationManager:
                 if w_inertia < 0.999:
                     st.sim_origin_offset += arm_delta * (1.0 - w_inertia)
                 pos_shift = -st.sim_origin_offset
+
+                # Live re-upload scene colliders if any object was scaled, deleted, or a Static Mesh moved
+                cur_sc_sig = self._compute_scene_collider_sig(scene, depsgraph)
+                if cur_sc_sig != st.scene_collider_sig:
+                    st.kinematic_scene_handles = colliders.upload_scene_colliders_to_world(
+                        lib, st.world_ptr, scene, depsgraph
+                    )
+                    st.scene_collider_sig = cur_sc_sig
 
                 # Update kinematic scene convex colliders (lookup by name to survive delete/undo safely)
                 for handle, sobj_name in st.kinematic_scene_handles:
@@ -963,6 +997,35 @@ def _on_frame_change_post(scene, depsgraph):
         _MANAGER.mark_all_dirty()
 
 
+def prune_deleted_scene_colliders(scene) -> bool:
+    """Remove Scene Collider entries whose target object was deleted from the scene."""
+    s = getattr(scene, "yume_settings", None)
+    if s is None or len(s.scene_colliders) == 0:
+        return False
+    removed = False
+    for idx in range(len(s.scene_colliders) - 1, -1, -1):
+        item = s.scene_colliders[idx]
+        try:
+            obj = item.obj
+            alive = (obj is not None) and (obj.name in scene.objects)
+        except ReferenceError:
+            alive = False
+        if not alive:
+            s.scene_colliders.remove(idx)
+            removed = True
+    if removed:
+        s.scene_collider_index = max(0, min(s.scene_collider_index, len(s.scene_colliders) - 1))
+        _MANAGER.mark_all_dirty()
+    return removed
+
+
+@bpy.app.handlers.persistent
+def _on_depsgraph_update_post(scene, _depsgraph):
+    if _MANAGER.is_rendering or _MANAGER._is_stepping:
+        return
+    prune_deleted_scene_colliders(scene)
+
+
 @bpy.app.handlers.persistent
 def _on_load_pre(_dummy):
     _MANAGER.clear_all()
@@ -988,6 +1051,8 @@ def _on_render_end(_scene):
 def register():
     if _on_frame_change_post not in bpy.app.handlers.frame_change_post:
         bpy.app.handlers.frame_change_post.append(_on_frame_change_post)
+    if _on_depsgraph_update_post not in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph_update_post)
     if _on_load_pre not in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.append(_on_load_pre)
     if _on_undo_redo_post not in bpy.app.handlers.undo_post:
@@ -1005,6 +1070,8 @@ def register():
 def unregister():
     if _on_frame_change_post in bpy.app.handlers.frame_change_post:
         bpy.app.handlers.frame_change_post.remove(_on_frame_change_post)
+    if _on_depsgraph_update_post in bpy.app.handlers.depsgraph_update_post:
+        bpy.app.handlers.depsgraph_update_post.remove(_on_depsgraph_update_post)
     if _on_load_pre in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.remove(_on_load_pre)
     if _on_undo_redo_post in bpy.app.handlers.undo_post:
