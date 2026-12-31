@@ -617,14 +617,14 @@ class SimulationManager:
                     ln.bone_a = pair[0]
                     ln.bone_b = pair[1]
                     ln.rest_distance = float(d)
-                    ln.min_factor = 0.78
-                    ln.max_factor = 1.48
+                    ln.min_factor = 0.60
+                    ln.max_factor = 1.65
                     ln.stiffness = float(layer.cloth_link_stiffness)
-                    ln.damping = 0.50
+                    ln.damping = 0.55
                     ln.is_cloth_edge = 1
                     lateral_links.append(ln)
 
-                    # Diagonal shear links to children (prevents folding/zigzagging)
+                    # Diagonal shear links to children (prevents folding/zigzagging without stiffening fabric)
                     ca = child_of.get(pair[0])
                     cb = child_of.get(pair[1])
                     if ca is not None and cb is not None:
@@ -639,10 +639,10 @@ class SimulationManager:
                                 sl.bone_a = dpair[0]
                                 sl.bone_b = dpair[1]
                                 sl.rest_distance = float(dd)
-                                sl.min_factor = 0.78
-                                sl.max_factor = 1.55
-                                sl.stiffness = float(layer.cloth_link_stiffness) * 0.30
-                                sl.damping = 0.50
+                                sl.min_factor = 0.58
+                                sl.max_factor = 1.75
+                                sl.stiffness = float(layer.cloth_link_stiffness) * 0.22
+                                sl.damping = 0.55
                                 sl.is_cloth_edge = 0
                                 lateral_links.append(sl)
 

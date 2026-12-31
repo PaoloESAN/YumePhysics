@@ -277,14 +277,12 @@ def _fit_collider_to_skinned_mesh(arm_obj, pb, meshes: List[object]) -> Tuple[fl
     if not meshes:
         return 0.0, 0.0, Vector((0.0, 0.0, 0.0))
 
-    # Candidate vertex group names: exact bone name, plus parent if this is a .001 split bone,
-    # plus direct deform children (handles both Rigify/Firefly and Skn_* rigs like Alice)
-    vg_names = {pb.name}
-    if pb.name.endswith(".001") and pb.parent is not None:
-        vg_names.add(pb.parent.name)
+    # First look for vertices weighted directly to this bone (or its twist/skn children).
+    # Only fall back to pb.parent.name on .001 split bones when pb.name has no own vertices!
+    own_vg_names = {pb.name}
     for ch in pb.children:
         if len(ch.children) == 0 or "twist" in ch.name.lower() or "skn" in ch.name.lower():
-            vg_names.add(ch.name)
+            own_vg_names.add(ch.name)
 
     bone_mat = arm_obj.matrix_world @ pb.bone.matrix_local
     b_pos, b_rot, _ = bone_mat.decompose()
@@ -292,27 +290,35 @@ def _fit_collider_to_skinned_mesh(arm_obj, pb, meshes: List[object]) -> Tuple[fl
     inv_rot = b_rot.inverted()
     length = max(0.02, float(pb.length))
 
-    local_pts: List[Vector] = []
-    for mo in meshes:
-        vg_indices = {mo.vertex_groups[n].index for n in vg_names if n in mo.vertex_groups}
-        if not vg_indices:
-            continue
-        mw = mo.matrix_world
-        for v in mo.data.vertices:
-            w_sum = 0.0
-            for g in v.groups:
-                if g.group in vg_indices:
-                    w_sum += g.weight
-            if w_sum < 0.35:
+    def _collect_local_pts(vg_names, y_lo_fac, y_hi_fac):
+        pts: List[Vector] = []
+        for mo in meshes:
+            vg_indices = {mo.vertex_groups[n].index for n in vg_names if n in mo.vertex_groups}
+            if not vg_indices:
                 continue
-            wp = mw @ v.co
-            lp = inv_rot @ (wp - b_pos)
-            # Keep vertices belonging to this bone's Y span (with small margin)
-            if -length * 0.15 <= lp.y <= length * 1.15:
-                r_xz = math.hypot(lp.x, lp.z)
-                # Ignore stray clothing/accessory verts wildly far from the limb
-                if r_xz < max(0.18, length * 1.2):
-                    local_pts.append(lp)
+            mw = mo.matrix_world
+            for v in mo.data.vertices:
+                w_sum = 0.0
+                for g in v.groups:
+                    if g.group in vg_indices:
+                        w_sum += g.weight
+                if w_sum < 0.35:
+                    continue
+                wp = mw @ v.co
+                lp = inv_rot @ (wp - b_pos)
+                if y_lo_fac * length <= lp.y <= y_hi_fac * length:
+                    r_xz = math.hypot(lp.x, lp.z)
+                    if r_xz < max(0.18, length * 1.2):
+                        pts.append(lp)
+        return pts
+
+    used_parent_fallback = False
+    local_pts = _collect_local_pts(own_vg_names, -0.15, 1.15)
+    if len(local_pts) < 12 and pb.name.endswith(".001") and pb.parent is not None:
+        # Split deform bone (e.g. Firefly DEF-thigh.L.001) shares its parent's vertex group:
+        # sample parent vertices across the limb to get accurate radius, without collapsing length!
+        used_parent_fallback = True
+        local_pts = _collect_local_pts({pb.parent.name}, -1.10, 1.15)
 
     if len(local_pts) < 12:
         return 0.0, 0.0, Vector((0.0, 0.0, 0.0))
@@ -348,19 +354,29 @@ def _fit_collider_to_skinned_mesh(arm_obj, pb, meshes: List[object]) -> Tuple[fl
     # arms/torso use p58 to ignore loose coats/sleeves.
     nl = pb.name.lower()
     is_thigh = any(k in nl for k in ("thigh", "upperleg", "upleg"))
+    is_limb = is_thigh or any(k in nl for k in ("shin", "calf", "lowerleg", "arm", "forearm"))
     radii = sorted(math.hypot(p.x - cx, p.z - cz) for p in local_pts)
     pct = 0.82 if is_thigh else 0.58
     measured_r = radii[min(len(radii) - 1, int(len(radii) * pct))]
 
-    y_min = max(0.0, ys[int(len(ys) * 0.08)])
-    y_max = min(length, ys[min(len(ys) - 1, int(len(ys) * 0.94))])
+    if used_parent_fallback:
+        # Keep full centered capsule along the .001 split segment (e.g. lower thigh to knee)
+        eff_len = max(0.04, length * 0.85)
+        cy = 0.0
+    else:
+        y_min = max(0.0, ys[int(len(ys) * 0.08)])
+        y_max = min(length, ys[min(len(ys) - 1, int(len(ys) * 0.94))])
 
-    # For upper thigh bones, trim the top 25% near the hip/groin so it never pushes waist skirt roots at rest
-    if is_thigh and not pb.name.endswith(".001"):
-        y_min = max(y_min, length * 0.28)
+        # For upper thigh bones, trim the top 25% near the hip/groin so it never pushes waist skirt roots at rest
+        if is_thigh and not pb.name.endswith(".001"):
+            y_min = max(y_min, length * 0.28)
 
-    eff_len = max(0.03, (y_max - y_min) * 0.90)
-    cy = 0.5 * (y_min + y_max) - (length * 0.5)
+        eff_len = max(0.03, (y_max - y_min) * 0.90)
+        cy = 0.5 * (y_min + y_max) - (length * 0.5)
+
+        if is_limb:
+            eff_len = max(eff_len, length * 0.62)
+            cy = max(-length * 0.24, min(length * 0.24, cy))
 
     # Cap max radii per body region so loose garments never inflate body capsules
     if any(k in nl for k in ("arm", "forearm")):
