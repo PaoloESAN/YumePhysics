@@ -9,7 +9,7 @@ class YUME_UL_layers(bpy.types.UIList):
         count = sum(1 for pb in arm.pose.bones if pb.yume_enabled and pb.yume_layer == item.name)
         icon_name = auto_detect.get_layer_icon(item.name)
 
-        split = layout.split(factor=0.60, align=True)
+        split = layout.split(factor=0.54, align=True)
         left = split.row(align=True)
         left.prop(item, "enabled", text="")
         left.prop(item, "name", text="", emboss=False, icon=icon_name)
@@ -18,8 +18,8 @@ class YUME_UL_layers(bpy.types.UIList):
         right.alignment = 'RIGHT'
 
         badges = []
-        if item.use_flow:
-            badges.append("F")
+        if getattr(item, "use_wind", False):
+            badges.append("W")
         if item.use_collisions:
             badges.append("C")
         suffix = f" {'/'.join(badges)}" if badges else ""
@@ -115,6 +115,8 @@ class VIEW3D_PT_yume_main(bpy.types.Panel):
         split_bake = bake_box.split(factor=0.70, align=True)
         split_bake.operator("yume.bake", text="Bake to Keyframes", icon='ACTION_TWEAK')
         split_bake.prop(settings, "bake_loop", text="Loop", toggle=True, icon='LOOP_FORWARDS')
+        if settings.show_advanced:
+            bake_box.prop(settings, "bake_preroll")
 
 
 def _draw_collapsible(layout, panel_id: str, settings, prop_name: str, title: str, icon: str, default_closed: bool = True):
@@ -165,9 +167,9 @@ class VIEW3D_PT_yume_layers(bpy.types.Panel):
         idx = max(0, min(len(arm_data.yume_layers) - 1, arm_data.yume_layer_index))
         layer = arm_data.yume_layers[idx]
 
-        # Optional Module Toggles (Physics is always active on enabled layers) + Layer Influence
+        # Per-Layer Module Toggles (Physics is always active on enabled layers) + Layer Influence
         mod_row = layout.row(align=True)
-        mod_row.prop(layer, "use_flow", text="Flow", toggle=True, icon='FORCE_HARMONIC')
+        mod_row.prop(layer, "use_wind", text="Wind", toggle=True, icon='FORCE_WIND')
         mod_row.prop(layer, "use_collisions", text="Collisions", toggle=True, icon='MOD_PHYSICS')
         layout.prop(layer, "influence", slider=True)
 
@@ -214,32 +216,83 @@ class VIEW3D_PT_yume_layers(bpy.types.Panel):
                 col.prop(layer, "chain_falloff")
                 col.prop(layer, "swing_limit")
                 col.prop(layer, "twist_limit")
-                col.prop(layer, "wind_influence")
-                col.prop(layer, "wind_phase")
 
-        # --- Collapsible: Flow (collapsed by default) ---
-        if layer.use_flow:
+        # --- Collapsible: Wind (collapsed by default, right below Physics — active immediately when Wind toggle is ON!) ---
+        if layer.use_wind:
             body = _draw_collapsible(
-                layout, "yume_layer_flow", settings, "ui_show_flow",
-                "Flow (Procedural Sway)", 'FORCE_HARMONIC', default_closed=True,
+                layout, "yume_layer_wind", settings, "ui_show_flow",
+                "Wind", 'FORCE_WIND', default_closed=True,
             )
             if body is not None:
-                fbox = body.box()
-                col = fbox.column(align=True)
-                col.prop(layer, "flow_amplitude", slider=True)
-                col.prop(layer, "flow_frequency", slider=True)
-                col.prop(layer, "flow_delay", slider=True)
-                col.prop(layer, "flow_speed", slider=True)
+                wbox = body.box()
+                row_m = wbox.row(align=True)
+                row_m.prop(settings, "wind_mode", expand=True)
 
-                if adv:
+                if settings.wind_mode in ('WAVE', 'BOTH'):
+                    wcol = wbox.column(align=True)
+                    if settings.wind_mode == 'BOTH':
+                        wcol.label(text="Sway", icon='FORCE_HARMONIC')
+                    wcol.prop(settings, "wave_amplitude", slider=True)
+                    wcol.prop(settings, "wave_frequency", slider=True)
+                    wcol.prop(settings, "wave_delay", slider=True)
+                    wcol.prop(settings, "wave_spread", slider=True)
+                    wcol.prop(settings, "wave_speed", slider=True)
+                    wcol.separator()
+                    wcol.prop(settings, "wave_axis")
+                    if adv:
+                        wcol.separator()
+                        wcol.prop(settings, "wave_offset")
+                        wcol.prop(settings, "wave_falloff")
+                        wcol.prop(settings, "wave_roll")
+                        wcol.prop(settings, "wave_sub_amplitude")
+                        wcol.prop(settings, "wave_sub_frequency")
+                        wcol.prop(settings, "wave_sub_delay")
+
+                if settings.wind_mode in ('DIRECTIONAL', 'BOTH'):
+                    if settings.wind_mode == 'BOTH':
+                        wbox.separator()
+                    col = wbox.column(align=True)
+                    if settings.wind_mode == 'BOTH':
+                        col.label(text="Force", icon='FORCE_WIND')
+                    row_q = col.row(align=True)
+                    op = row_q.operator("yume.wind_set_angles", text="-X")
+                    op.yaw, op.pitch = 180.0, 0.0
+                    op = row_q.operator("yume.wind_set_angles", text="+X")
+                    op.yaw, op.pitch = 0.0, 0.0
+                    op = row_q.operator("yume.wind_set_angles", text="Front")
+                    op.yaw, op.pitch = 90.0, 0.0
+                    op = row_q.operator("yume.wind_set_angles", text="Back")
+                    op.yaw, op.pitch = -90.0, 0.0
+
+                    col.prop(settings, "wind_yaw", slider=True)
+                    col.prop(settings, "wind_pitch", slider=True)
                     col.separator()
-                    col.prop(layer, "flow_offset")
-                    col.prop(layer, "flow_falloff")
-                    col.prop(layer, "flow_roll")
-                    col.prop(layer, "flow_sub_amplitude")
-                    col.prop(layer, "flow_sub_frequency")
-                    col.prop(layer, "flow_sub_delay")
-                    col.prop(layer, "flow_axis")
+                    col.prop(settings, "wind_strength", slider=True)
+                    col.prop(settings, "wind_turbulence", slider=True)
+                    if adv:
+                        col.prop(settings, "wind_noise_scale")
+                        col.prop(settings, "wind_noise_speed")
+                        col.prop(settings, "wind_seed")
+
+                    col.separator()
+                    row_bf = col.row(align=True)
+                    row_bf.prop(settings, "use_blender_wind", text="Blender Force Fields", toggle=True, icon='FORCE_TURBULENCE')
+                    row_bf.operator("yume.add_blender_wind", text="", icon='ADD')
+                    if settings.use_blender_wind:
+                        bf_count = sum(
+                            1 for o in context.scene.objects
+                            if getattr(o, "field", None)
+                            and o.field.type in ('WIND', 'TURBULENCE', 'VORTEX', 'FORCE')
+                            and not o.hide_viewport
+                        )
+                        col.label(text=f"Active Force Fields: {bf_count}", icon='INFO')
+                        col.prop(settings, "blender_wind_scale", slider=True)
+
+                wbox.separator()
+                lcol = wbox.column(align=True)
+                lcol.prop(layer, "wind_influence", text="Layer Wind Scale", slider=True)
+                if adv:
+                    lcol.prop(layer, "wind_phase")
 
         # --- Collapsible: Layer Collisions (collapsed by default) ---
         if layer.use_collisions:
@@ -363,9 +416,9 @@ class VIEW3D_PT_yume_colliders(bpy.types.Panel):
                     col.prop(sc, "collision_group")
 
 
-class VIEW3D_PT_yume_environment(bpy.types.Panel):
-    bl_label = "Wind & Solver"
-    bl_idname = "VIEW3D_PT_yume_environment"
+class VIEW3D_PT_yume_solver(bpy.types.Panel):
+    bl_label = "Solver"
+    bl_idname = "VIEW3D_PT_yume_solver"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category = "Yume Physics"
@@ -374,64 +427,13 @@ class VIEW3D_PT_yume_environment(bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
         settings = context.scene.yume_settings
-        adv = settings.show_advanced
 
-        # Native Blender Force Fields support (Wind, Turbulence, Vortex, Radial Force)
-        bfbox = layout.box()
-        row_bf = bfbox.row(align=True)
-        row_bf.prop(settings, "use_blender_wind", toggle=True, icon='FORCE_WIND')
-        row_bf.operator("yume.add_blender_wind", text="", icon='ADD')
-        if settings.use_blender_wind:
-            bf_count = sum(
-                1 for o in context.scene.objects
-                if getattr(o, "field", None)
-                and o.field.type in ('WIND', 'TURBULENCE', 'VORTEX', 'FORCE')
-                and not o.hide_viewport
-            )
-            bfbox.label(text=f"Active Force Fields: {bf_count} (Wind/Turb/Vortex/Force)", icon='INFO')
-            bfbox.prop(settings, "blender_wind_scale", slider=True)
-
-        wbox = layout.box()
-        wbox.prop(settings, "wind_enabled", text="Yume Built-in Wind", toggle=True, icon='FORCE_WIND')
-        if settings.wind_enabled:
-            col = wbox.column(align=True)
-            row_q = col.row(align=True)
-            op = row_q.operator("yume.wind_set_angles", text="-X")
-            op.yaw, op.pitch = 180.0, 0.0
-            op = row_q.operator("yume.wind_set_angles", text="+X")
-            op.yaw, op.pitch = 0.0, 0.0
-            op = row_q.operator("yume.wind_set_angles", text="Front")
-            op.yaw, op.pitch = 90.0, 0.0
-            op = row_q.operator("yume.wind_set_angles", text="Back")
-            op.yaw, op.pitch = -90.0, 0.0
-
-            row_q2 = col.row(align=True)
-            row_q2.operator("yume.wind_from_view", text="From View", icon='VIEW_CAMERA')
-            row_q2.operator("yume.spawn_wind_arrow", text="Spawn Arrow", icon='EMPTY_SINGLE_ARROW')
-
-            sub = col.column(align=True)
-            sub.enabled = (settings.wind_object is None)
-            sub.prop(settings, "wind_yaw", slider=True)
-            sub.prop(settings, "wind_pitch", slider=True)
-
-            col.prop(settings, "wind_object", text="Arrow")
-            col.separator()
-            col.prop(settings, "wind_strength", slider=True)
-            col.prop(settings, "wind_turbulence", slider=True)
-            if adv:
-                col.prop(settings, "wind_noise_scale")
-                col.prop(settings, "wind_noise_speed")
-                col.prop(settings, "wind_seed")
-
-        if adv:
-            sbox = layout.box()
-            sbox.label(text="Solver & Bake", icon='SETTINGS')
-            col = sbox.column(align=True)
-            col.prop(settings, "gravity")
-            col.prop(settings, "world_inertia", slider=True)
-            col.prop(settings, "substeps")
-            col.prop(settings, "bake_preroll")
-            col.prop(settings, "bake_loop")
+        sbox = layout.box()
+        col = sbox.column(align=True)
+        col.prop(settings, "gravity")
+        col.separator(factor=0.5)
+        col.prop(settings, "world_inertia", slider=True)
+        col.prop(settings, "substeps")
 
 
 _CLASSES = (
@@ -441,7 +443,7 @@ _CLASSES = (
     VIEW3D_PT_yume_main,
     VIEW3D_PT_yume_layers,
     VIEW3D_PT_yume_colliders,
-    VIEW3D_PT_yume_environment,
+    VIEW3D_PT_yume_solver,
 )
 
 

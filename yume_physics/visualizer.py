@@ -202,37 +202,70 @@ def _draw_callback():
                 _draw_lines(shader, chain_lines, (0.95, 0.35, 0.85, 0.85), 2.0)
                 _draw_lines(shader, ring_lines, (1.00, 0.55, 0.20, 0.85), 1.8)
 
-        # 3. Wind direction guide (always matches effective wind direction from Empty or Yaw/Pitch)
-        if settings.show_guides and settings.wind_enabled:
-            d = simulation.get_effective_wind_direction(scene)
-            if d.length > 1e-4:
-                d.normalize()
-                if settings.wind_object is not None and settings.wind_object.name in bpy.data.objects:
-                    origin = settings.wind_object.matrix_world.translation.copy()
-                elif context.active_object:
-                    origin = context.active_object.location + Vector((0.0, 0.0, 1.85))
-                else:
-                    origin = Vector((0.0, 0.0, 1.5))
-                length = max(0.35, min(1.8, 0.35 + settings.wind_strength * 0.12))
-                tip = origin + d * length
-                side = d.cross(Vector((0.0, 0.0, 1.0)))
-                if side.length < 1e-4:
-                    side = d.cross(Vector((0.0, 1.0, 0.0)))
-                side.normalize()
-                up_v = side.cross(d).normalized()
-                head_len = length * 0.24
-                w1 = tip - d * head_len + side * (head_len * 0.45)
-                w2 = tip - d * head_len - side * (head_len * 0.45)
-                w3 = tip - d * head_len + up_v * (head_len * 0.45)
-                w4 = tip - d * head_len - up_v * (head_len * 0.45)
-                wind_lines = [
-                    (origin.x, origin.y, origin.z), (tip.x, tip.y, tip.z),
-                    (tip.x, tip.y, tip.z), (w1.x, w1.y, w1.z),
-                    (tip.x, tip.y, tip.z), (w2.x, w2.y, w2.z),
-                    (tip.x, tip.y, tip.z), (w3.x, w3.y, w3.z),
-                    (tip.x, tip.y, tip.z), (w4.x, w4.y, w4.z),
-                ]
-                _draw_lines(shader, wind_lines, (0.35, 0.85, 1.00, 0.95), 2.5)
+        # 3. Wind & Sway 3D viewport arrows (auto-shown whenever any layer has Wind ON or global wind_enabled)
+        obj_act = context.active_object
+        any_layer_wind = (
+            obj_act is not None
+            and obj_act.type == 'ARMATURE'
+            and any(l.enabled and getattr(l, "use_wind", False) for l in obj_act.data.yume_layers)
+        )
+        wind_visible = bool(settings.show_guides and (settings.wind_enabled or any_layer_wind))
+
+        if wind_visible:
+            base_origin = (
+                obj_act.location + Vector((0.0, 0.0, 1.85))
+                if obj_act is not None
+                else Vector((0.0, 0.0, 1.5))
+            )
+
+            # Single-headed cyan arrow (---> ) for Force mode
+            if settings.wind_mode in ('DIRECTIONAL', 'BOTH'):
+                d = simulation.get_effective_wind_direction(scene)
+                if d.length > 1e-4:
+                    d.normalize()
+                    origin = base_origin.copy()
+                    length = max(0.35, min(1.8, 0.35 + settings.wind_strength * 0.12))
+                    tip = origin + d * length
+                    side = d.cross(Vector((0.0, 0.0, 1.0)))
+                    if side.length < 1e-4:
+                        side = d.cross(Vector((0.0, 1.0, 0.0)))
+                    side.normalize()
+                    up_v = side.cross(d).normalized()
+                    head_len = length * 0.24
+                    w1 = tip - d * head_len + side * (head_len * 0.45)
+                    w2 = tip - d * head_len - side * (head_len * 0.45)
+                    w3 = tip - d * head_len + up_v * (head_len * 0.45)
+                    w4 = tip - d * head_len - up_v * (head_len * 0.45)
+                    wind_lines = [
+                        (origin.x, origin.y, origin.z), (tip.x, tip.y, tip.z),
+                        (tip.x, tip.y, tip.z), (w1.x, w1.y, w1.z),
+                        (tip.x, tip.y, tip.z), (w2.x, w2.y, w2.z),
+                        (tip.x, tip.y, tip.z), (w3.x, w3.y, w3.z),
+                        (tip.x, tip.y, tip.z), (w4.x, w4.y, w4.z),
+                    ]
+                    _draw_lines(shader, wind_lines, (0.35, 0.85, 1.00, 0.95), 2.5)
+
+            # Double-headed violet arrow (<--->) for Sway mode showing exact oscillation direction
+            if settings.wind_mode in ('WAVE', 'BOTH'):
+                sd = simulation.get_effective_sway_direction(scene)
+                if sd.length > 1e-4:
+                    sd.normalize()
+                    sway_origin = base_origin + (Vector((0.0, 0.0, 0.18)) if settings.wind_mode == 'BOTH' else Vector((0.0, 0.0, 0.0)))
+                    half_len = max(0.25, min(0.85, 0.22 + settings.wave_amplitude * 0.012))
+                    p_pos = sway_origin + sd * half_len
+                    p_neg = sway_origin - sd * half_len
+                    side = sd.cross(Vector((0.0, 0.0, 1.0)))
+                    if side.length < 1e-4:
+                        side = sd.cross(Vector((0.0, 1.0, 0.0)))
+                    side.normalize()
+                    up_v = side.cross(sd).normalized()
+                    hlen = half_len * 0.32
+                    sway_lines = [(p_neg.x, p_neg.y, p_neg.z), (p_pos.x, p_pos.y, p_pos.z)]
+                    for tip_pt, dir_v in ((p_pos, sd), (p_neg, -sd)):
+                        for ortho in (side, -side, up_v, -up_v):
+                            wing = tip_pt - dir_v * hlen + ortho * (hlen * 0.45)
+                            sway_lines.extend([(tip_pt.x, tip_pt.y, tip_pt.z), (wing.x, wing.y, wing.z)])
+                    _draw_lines(shader, sway_lines, (0.78, 0.50, 1.00, 0.95), 2.5)
     finally:
         gpu.state.line_width_set(1.0)
         gpu.state.blend_set('NONE')

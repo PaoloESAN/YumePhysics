@@ -239,6 +239,7 @@ def run_smoke():
         bpy.context.view_layer.update()
 
     scene.yume_settings.wind_enabled = True
+    scene.yume_settings.wind_mode = 'DIRECTIONAL'
     scene.yume_settings.wind_strength = 12.0
     scene.yume_settings.wind_direction = (1.0, 0.0, 0.0)
     _zero_pose()

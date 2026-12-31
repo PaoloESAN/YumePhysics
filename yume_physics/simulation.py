@@ -1,6 +1,7 @@
 import ctypes
 import math
 import time
+import zlib
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -132,6 +133,17 @@ def get_effective_wind_direction(scene) -> Vector:
     return d.normalized() if d.length_squared > 1e-8 else Vector((1.0, 0.0, 0.0))
 
 
+def get_effective_sway_direction(scene) -> Vector:
+    """Map Blender's DIRECTION sphere (X=right, Y=up, Z=toward-screen) to intuitive 3D world space:
+    white spot facing screen (0,0,+1) -> Front/Back (0,-1,0), Left/Right -> +-X, Up/Down -> +-Z."""
+    s = scene.yume_settings
+    ax = Vector(s.wave_axis)
+    w = Vector((ax.x, -ax.z, ax.y))
+    if w.length_squared < 1e-6:
+        return Vector((1.0, 0.0, 0.0))
+    return w.normalized()
+
+
 class SimulationManager:
     def __init__(self):
         self.states: Dict[str, ArmatureSimState] = {}
@@ -257,18 +269,26 @@ class SimulationManager:
         total_turb = 0.0
         any_wind = False
 
-        if s.wind_enabled:
+        any_layer_wind = (
+            arm_obj is not None
+            and arm_obj.type == 'ARMATURE'
+            and any(l.enabled and getattr(l, "use_wind", False) for l in arm_obj.data.yume_layers)
+        )
+        wind_active = bool(s.wind_enabled or any_layer_wind)
+
+        if wind_active and s.wind_mode in ('DIRECTIONAL', 'BOTH'):
             wdir = get_effective_wind_direction(scene)
             total_vec += wdir * float(s.wind_strength)
             total_turb += float(s.wind_turbulence)
             any_wind = True
 
-        target_pos = arm_obj.matrix_world.translation if arm_obj is not None else Vector((0.0, 0.0, 0.0))
-        bf_vec, bf_turb, bf_count = sample_blender_wind_fields(scene, depsgraph, target_pos)
-        if bf_count > 0:
-            total_vec += bf_vec
-            total_turb += bf_turb
-            any_wind = True
+        if wind_active and s.use_blender_wind:
+            target_pos = arm_obj.matrix_world.translation if arm_obj is not None else Vector((0.0, 0.0, 0.0))
+            bf_vec, bf_turb, bf_count = sample_blender_wind_fields(scene, depsgraph, target_pos)
+            if bf_count > 0:
+                total_vec += bf_vec
+                total_turb += bf_turb
+                any_wind = True
 
         wind = bridge.YumeWindParams()
         wind.enabled = 1 if any_wind else 0
@@ -356,6 +376,14 @@ class SimulationManager:
                     c += tp
                 ring_centroids[key] = c / float(len(items))
 
+        # Precompute chain max depth per root bone so Sway Delay & Falloff stay consistent
+        # regardless of whether a hair strand has 2 bones or 8 bones!
+        chain_max_depth: Dict[int, int] = {}
+        for i, (_, _, _, depth) in enumerate(ordered):
+            r_idx = root_indices[i]
+            if depth > chain_max_depth.get(r_idx, 0):
+                chain_max_depth[r_idx] = depth
+
         for i, (pb, layer, p_idx, depth) in enumerate(ordered):
             st.bone_names.append(pb.name)
             st.bone_parent_ids.append(p_idx)
@@ -400,30 +428,71 @@ class SimulationManager:
             desc.collision_layer = group_bit
             desc.collision_mask = mask_bits
 
+            b_pos, b_rot = rest_world_poses[i]
+            p_pos, p_rot = kparent_world_poses[i]
+
+            s_env = scene.yume_settings
+            layer_wind_on = bool(getattr(layer, "use_wind", False) or s_env.wind_enabled) and float(layer.wind_influence) > 1e-4
+            scene_wave_on = bool(layer_wind_on and s_env.wind_mode in ('WAVE', 'BOTH'))
+
             desc.use_physics = 1 if layer.use_physics else 0
-            desc.use_flow = 1 if layer.use_flow else 0
+            desc.use_flow = 1 if (scene_wave_on or layer.use_flow) else 0
             desc.use_collisions = 1 if layer.use_collisions else 0
             desc.self_collision = 1 if layer.self_collision else 0
 
-            desc.flow_amplitude = math.radians(float(layer.flow_amplitude))
-            desc.flow_frequency = float(layer.flow_frequency)
-            desc.flow_delay = math.radians(float(layer.flow_delay))
-            desc.flow_offset = math.radians(float(layer.flow_offset))
-            desc.flow_falloff = float(layer.flow_falloff)
-            desc.flow_speed = float(layer.flow_speed)
-            desc.flow_roll = math.radians(float(layer.flow_roll))
-            desc.flow_sub_amplitude = math.radians(float(layer.flow_sub_amplitude))
-            desc.flow_sub_frequency = float(layer.flow_sub_frequency)
-            desc.flow_sub_delay = math.radians(float(layer.flow_sub_delay))
-            desc.flow_axis[0] = float(layer.flow_axis[0])
-            desc.flow_axis[1] = float(layer.flow_axis[1])
-            desc.flow_axis[2] = float(layer.flow_axis[2])
+            if scene_wave_on:
+                w_mul = min(2.0, float(layer.wind_influence))
+                r_idx = root_indices[i]
+                chain_spans = max(1, chain_max_depth.get(r_idx, 0))
+                root_name = ordered[r_idx][0].name
+                strand_frac = (zlib.crc32(root_name.encode("utf-8")) & 0xFFFFFFFF) / 4294967295.0
+                strand_phase_deg = strand_frac * float(s_env.wave_spread)
 
-            desc.wind_influence = float(layer.wind_influence)
+                # Normalize delay & tip falloff across total chain length so 2-bone and 8-bone chains
+                # produce the exact same crisp S-curve wave without canceling out or exploding!
+                tip_ratio = max(0.2, float(s_env.wave_falloff))
+                per_bone_falloff = tip_ratio ** (1.0 / float(chain_spans))
+                root_amp_scale = 1.0 / max(1.0, math.sqrt(tip_ratio))
+
+                desc.flow_amplitude = math.radians(float(s_env.wave_amplitude) * w_mul * root_amp_scale)
+                desc.flow_frequency = float(s_env.wave_frequency)
+                desc.flow_delay = math.radians(float(s_env.wave_delay)) / float(chain_spans)
+                desc.flow_offset = math.radians(float(s_env.wave_offset) + float(layer.wind_phase) + strand_phase_deg)
+                desc.flow_falloff = float(per_bone_falloff)
+                desc.flow_speed = float(s_env.wave_speed)
+                desc.flow_roll = math.radians(float(s_env.wave_roll) * w_mul)
+                desc.flow_sub_amplitude = math.radians(float(s_env.wave_sub_amplitude) * w_mul)
+                desc.flow_sub_frequency = float(s_env.wave_sub_frequency)
+                desc.flow_sub_delay = math.radians(float(s_env.wave_sub_delay)) / float(chain_spans)
+                # Convert world sway direction (matching the 3D double-headed arrow) into each bone's
+                # exact local bend axis so all chains swing cleanly along the arrow regardless of bone roll!
+                sway_w = get_effective_sway_direction(scene)
+                sway_local = b_rot.inverted() @ sway_w
+                bend_axis = Vector((0.0, 1.0, 0.0)).cross(sway_local)
+                if bend_axis.length_squared < 1e-6:
+                    bend_axis = Vector((1.0, 0.0, 0.0))
+                else:
+                    bend_axis.normalize()
+                desc.flow_axis[0] = float(bend_axis.x)
+                desc.flow_axis[1] = float(bend_axis.y)
+                desc.flow_axis[2] = float(bend_axis.z)
+            else:
+                desc.flow_amplitude = math.radians(float(layer.flow_amplitude))
+                desc.flow_frequency = float(layer.flow_frequency)
+                desc.flow_delay = math.radians(float(layer.flow_delay))
+                desc.flow_offset = math.radians(float(layer.flow_offset))
+                desc.flow_falloff = float(layer.flow_falloff)
+                desc.flow_speed = float(layer.flow_speed)
+                desc.flow_roll = math.radians(float(layer.flow_roll))
+                desc.flow_sub_amplitude = math.radians(float(layer.flow_sub_amplitude))
+                desc.flow_sub_frequency = float(layer.flow_sub_frequency)
+                desc.flow_sub_delay = math.radians(float(layer.flow_sub_delay))
+                desc.flow_axis[0] = float(layer.flow_axis[0])
+                desc.flow_axis[1] = float(layer.flow_axis[1])
+                desc.flow_axis[2] = float(layer.flow_axis[2])
+
+            desc.wind_influence = float(layer.wind_influence) if layer_wind_on else 0.0
             desc.wind_phase = math.radians(float(layer.wind_phase))
-
-            b_pos, b_rot = rest_world_poses[i]
-            p_pos, p_rot = kparent_world_poses[i]
 
             desc.bone_shape_type = 1 if layer.bone_shape == 'PANEL_BOX' else 0
             desc.panel_width = float(layer.panel_width)

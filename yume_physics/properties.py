@@ -12,9 +12,39 @@ from bpy.props import (
 )
 
 
+def _redraw_view3d(context) -> None:
+    wm = getattr(context, "window_manager", None) if context else getattr(bpy.context, "window_manager", None)
+    if wm is None:
+        return
+    for win in wm.windows:
+        for area in win.screen.areas:
+            if area.type == 'VIEW_3D':
+                area.tag_redraw()
+
+
 def _mark_dirty(self, context):
     from . import simulation
     simulation.mark_all_dirty()
+
+
+def _on_overlay_changed(self, context):
+    _redraw_view3d(context)
+
+
+def _on_layer_wind_changed(self, context):
+    if self.use_wind and context and getattr(context, "scene", None) and hasattr(context.scene, "yume_settings"):
+        s = context.scene.yume_settings
+        if not s.show_guides:
+            s.show_guides = True
+    _mark_dirty(self, context)
+    _redraw_view3d(context)
+
+
+def _on_wind_enabled_changed(self, context):
+    if self.wind_enabled and not self.show_guides:
+        self.show_guides = True
+    _mark_dirty(self, context)
+    _redraw_view3d(context)
 
 
 def _on_wind_angle_changed(self, context):
@@ -23,6 +53,12 @@ def _on_wind_angle_changed(self, context):
     cp = math.cos(pitch)
     self.wind_direction = (cp * math.cos(yaw), cp * math.sin(yaw), math.sin(pitch))
     _mark_dirty(self, context)
+    _redraw_view3d(context)
+
+
+def _on_wind_param_changed(self, context):
+    _mark_dirty(self, context)
+    _redraw_view3d(context)
 
 
 def _on_layer_name_changed(self, context):
@@ -48,17 +84,23 @@ class YUME_LayerItem(bpy.types.PropertyGroup):
         description="Blend between manual/rest pose (0.0) and full Yume simulation (1.0) — keyframeable",
     )
 
-    # Independent module toggles (Physics ON by default; Flow & Collisions optional)
+    # Independent module toggles (Physics ON by default; Wind & Collisions per layer)
     use_physics: BoolProperty(
         name="Physics",
         default=True,
         description="Simulate dynamic bone physics using Jolt Physics",
         update=_mark_dirty,
     )
+    use_wind: BoolProperty(
+        name="Wind",
+        default=False,
+        description="Enable Wind / Sway on this layer",
+        update=_on_layer_wind_changed,
+    )
     use_flow: BoolProperty(
         name="Flow (Sway)",
         default=False,
-        description="Add procedural wavy sway (combines with Physics or runs standalone)",
+        description="Legacy per-layer procedural sway flag (kept for presets and saved scenes)",
         update=_mark_dirty,
     )
     use_collisions: BoolProperty(
@@ -384,8 +426,18 @@ class YUME_SceneSettings(bpy.types.PropertyGroup):
     )
     wind_enabled: BoolProperty(
         name="Enable Wind", default=False,
-        description="Enable global 3D wind field with deterministic turbulence",
-        update=_mark_dirty,
+        description="Enable Wind & Wave sway and show the wind direction arrow in the viewport",
+        update=_on_wind_enabled_changed,
+    )
+    wind_mode: EnumProperty(
+        name="Wind Mode",
+        items=[
+            ('WAVE', "Sway", "Rhythmic back-and-forth oscillating sway along the chosen direction"),
+            ('DIRECTIONAL', "Force", "Physical wind pushing in one direction with gusts and turbulence"),
+            ('BOTH', "Both", "Combine rhythmic Sway with directional Force wind"),
+        ],
+        default='WAVE',
+        update=_on_wind_param_changed,
     )
     wind_yaw: FloatProperty(
         name="Yaw (Horizontal)", default=0.0, min=-180.0, max=180.0,
@@ -400,13 +452,13 @@ class YUME_SceneSettings(bpy.types.PropertyGroup):
     wind_object: PointerProperty(
         name="Wind Arrow Object", type=bpy.types.Object,
         description="Optional Empty/Object whose local +Z arrow controls wind direction live in the 3D Viewport",
-        update=_mark_dirty,
+        update=_on_wind_param_changed,
     )
     wind_direction: FloatVectorProperty(
-        name="Direction", size=3, default=(1.0, 0.0, 0.0), subtype='DIRECTION', update=_mark_dirty
+        name="Direction", size=3, default=(1.0, 0.0, 0.0), subtype='DIRECTION', update=_on_wind_param_changed
     )
     wind_strength: FloatProperty(
-        name="Strength", default=4.0, min=0.0, max=35.0, update=_mark_dirty
+        name="Strength", default=4.0, min=0.0, max=35.0, update=_on_wind_param_changed
     )
     wind_turbulence: FloatProperty(
         name="Turbulence", default=1.0, min=0.0, max=25.0, update=_mark_dirty
@@ -418,6 +470,68 @@ class YUME_SceneSettings(bpy.types.PropertyGroup):
         name="Noise Speed", default=0.5, min=0.0, max=10.0, update=_mark_dirty
     )
     wind_seed: IntProperty(name="Seed", default=0, min=0, max=99999, update=_mark_dirty)
+
+    # Unified Sway (Procedural Flow) controls inside Wind
+    wave_amplitude: FloatProperty(
+        name="Amplitude", default=14.0, min=0.0, max=90.0,
+        description="Primary sway amplitude in degrees",
+        update=_on_wind_param_changed,
+    )
+    wave_frequency: FloatProperty(
+        name="Frequency", default=0.85, min=0.0, max=10.0,
+        description="Sway oscillation frequency (Hz)",
+        update=_mark_dirty,
+    )
+    wave_delay: FloatProperty(
+        name="Delay", default=160.0, min=-360.0, max=360.0,
+        description="Total wave lag from root to tip of each chain in degrees (0 = stiff, 180 = S-curve, 360 = full wave; negative reverses direction)",
+        update=_mark_dirty,
+    )
+    wave_spread: FloatProperty(
+        name="Strand Offset", default=60.0, min=0.0, max=360.0,
+        description="Stagger phase between different hair strands / chains (0 = all move together, 180-360 = organic desynced strands)",
+        update=_mark_dirty,
+    )
+    wave_speed: FloatProperty(
+        name="Speed", default=1.0, min=-5.0, max=5.0,
+        description="Global sway time multiplier",
+        update=_mark_dirty,
+    )
+    wave_axis: FloatVectorProperty(
+        name="Sway Direction", size=3, default=(1.0, 0.0, 0.0), subtype='DIRECTION',
+        description="World direction along which bones sway back and forth (shown by the double-headed arrow)",
+        update=_on_wind_param_changed,
+    )
+    wave_offset: FloatProperty(
+        name="Time Offset", default=0.0, min=-360.0, max=360.0,
+        description="Global starting phase shift in degrees (useful to align loop start frame)",
+        update=_mark_dirty,
+    )
+    wave_falloff: FloatProperty(
+        name="Tip Falloff", default=1.50, min=0.2, max=3.0,
+        description="Tip-to-root amplitude ratio across each chain (>1 = fluid trailing tips, <1 = stiffer tips)",
+        update=_mark_dirty,
+    )
+    wave_roll: FloatProperty(
+        name="Roll", default=0.0, min=0.0, max=90.0,
+        description="Twist/roll sway amplitude in degrees",
+        update=_mark_dirty,
+    )
+    wave_sub_amplitude: FloatProperty(
+        name="Sub Amplitude", default=0.0, min=0.0, max=60.0,
+        description="Secondary wave amplitude in degrees",
+        update=_mark_dirty,
+    )
+    wave_sub_frequency: FloatProperty(
+        name="Sub Frequency", default=2.3, min=0.0, max=15.0,
+        description="Secondary wave frequency (Hz)",
+        update=_mark_dirty,
+    )
+    wave_sub_delay: FloatProperty(
+        name="Sub Delay", default=25.0, min=-180.0, max=180.0,
+        description="Secondary wave phase delay in degrees",
+        update=_mark_dirty,
+    )
 
     # Blender 4.1 fallback flags for collapsible sub-panels (4.2+ uses native layout.panel)
     ui_show_presets: BoolProperty(name="Presets", default=True)
@@ -435,14 +549,17 @@ class YUME_SceneSettings(bpy.types.PropertyGroup):
     show_colliders: BoolProperty(
         name="Colliders", default=True,
         description="Show/hide body bone colliders and floor overlay in the 3D Viewport",
+        update=_on_overlay_changed,
     )
     show_cloth_panels: BoolProperty(
         name="Panels", default=True,
         description="Show/hide cloth/skirt panel boxes overlay in the 3D Viewport",
+        update=_on_overlay_changed,
     )
     show_guides: BoolProperty(
         name="Guides", default=True,
         description="Show/hide Wind direction and Flow sway guides in the 3D Viewport",
+        update=_on_overlay_changed,
     )
 
 

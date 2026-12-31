@@ -815,6 +815,7 @@ class YUME_OT_add_blender_wind(bpy.types.Operator):
             bpy.ops.object.mode_set(mode='POSE')
 
         context.scene.yume_settings.use_blender_wind = True
+        _redraw_view3d(context)
         self.report({'INFO'}, "Added Blender Force Field (Wind) — rotate/animate it and Yume reacts automatically")
         return {'FINISHED'}
 

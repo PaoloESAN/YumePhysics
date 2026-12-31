@@ -126,7 +126,7 @@ CATEGORY_PRESETS: Dict[str, Dict[str, dict]] = {
     },
     "Chest": {
         "Subtle / Natural": {
-            "use_physics": True, "use_flow": False,
+            "use_physics": True, "use_wind": False, "use_flow": False,
             "bone_shape": 'CAPSULE', "use_cloth_links": False,
             "stiffness": 0.40, "damping": 0.36, "gravity_scale": 0.0,
             "mass": 0.32, "air_drag": 0.04, "chain_falloff": 0.95,
@@ -134,7 +134,7 @@ CATEGORY_PRESETS: Dict[str, Dict[str, dict]] = {
             "friction": 0.30, "restitution": 0.0, "wind_influence": 0.0,
         },
         "Soft Natural": {
-            "use_physics": True, "use_flow": False,
+            "use_physics": True, "use_wind": False, "use_flow": False,
             "bone_shape": 'CAPSULE', "use_cloth_links": False,
             "stiffness": 0.28, "damping": 0.30, "gravity_scale": 0.0,
             "mass": 0.36, "air_drag": 0.03, "chain_falloff": 0.95,
@@ -142,7 +142,7 @@ CATEGORY_PRESETS: Dict[str, Dict[str, dict]] = {
             "friction": 0.28, "restitution": 0.0, "wind_influence": 0.0,
         },
         "Firm / Sports": {
-            "use_physics": True, "use_flow": False,
+            "use_physics": True, "use_wind": False, "use_flow": False,
             "bone_shape": 'CAPSULE', "use_cloth_links": False,
             "stiffness": 0.68, "damping": 0.50, "gravity_scale": 0.0,
             "mass": 0.28, "air_drag": 0.06, "chain_falloff": 0.98,
@@ -150,7 +150,7 @@ CATEGORY_PRESETS: Dict[str, Dict[str, dict]] = {
             "friction": 0.35, "restitution": 0.0, "wind_influence": 0.0,
         },
         "Anime Bounce": {
-            "use_physics": True, "use_flow": False,
+            "use_physics": True, "use_wind": False, "use_flow": False,
             "bone_shape": 'CAPSULE', "use_cloth_links": False,
             "stiffness": 0.26, "damping": 0.20, "gravity_scale": 0.0,
             "mass": 0.38, "air_drag": 0.02, "chain_falloff": 0.95,
