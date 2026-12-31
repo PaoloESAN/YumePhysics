@@ -336,12 +336,12 @@ class VIEW3D_PT_yume_colliders(bpy.types.Panel):
                         col.prop(c, "restitution", slider=True)
                         col.prop(c, "collision_group")
 
-        # Collapsible Scene Object Colliders (collapsed by default)
+        # Scene Object Colliders (expanded by default)
         sc_count = len(settings.scene_colliders)
         sc_title = f"Scene Colliders ({sc_count})" if sc_count > 0 else "Scene Colliders"
         s_body = _draw_collapsible(
             layout, "yume_scene_colliders", settings, "ui_show_scene_cols",
-            sc_title, 'OBJECT_DATA', default_closed=True,
+            sc_title, 'OBJECT_DATA', default_closed=False,
         )
         if s_body is not None:
             sbox = s_body.box()

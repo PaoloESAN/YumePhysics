@@ -166,9 +166,8 @@ inline bool push_point_out_of_collider(
         normal = JPH::Vec3(0.0f, 0.0f, 1.0f);
     }
 
-    // Anti-tunneling / Outward-side projection for skirts & cloth:
-    // When a thigh is vertical (resting), lift ~ 0 -> pure horizontal outward push (no floating skirt!).
-    // When a thigh raises forward/sideways, lift -> 1 -> outward + strong +Z pushes skirt cleanly ON TOP of thigh.
+    // Smooth, continuous outward-side guidance for skirts & cloth on raised thighs:
+    // ZERO discontinuous teleport jumps!
     if (has_outward && outward_world.LengthSq() > 1e-6f) {
         JPH::Vec3 out_horiz = outward_world;
         out_horiz.SetZ(0.0f);
@@ -180,10 +179,12 @@ inline bool push_point_out_of_collider(
 
         float lift = 0.0f;
         if (st == YUME_SHAPE_CAPSULE) {
-            lift = clampf(1.0f - std::fabs(c.cap_axis.GetZ()), 0.0f, 1.0f);
+            // Only apply upward lift when the capsule is clearly tilted/raised (e.g. lifted thigh)
+            float tilt = clampf(1.0f - std::fabs(c.cap_axis.GetZ()), 0.0f, 1.0f);
+            lift = clampf((tilt - 0.25f) / 0.65f, 0.0f, 1.0f);
         }
 
-        JPH::Vec3 out_dir = out_horiz + JPH::Vec3(0.0f, 0.0f, 1.35f * lift);
+        JPH::Vec3 out_dir = out_horiz + JPH::Vec3(0.0f, 0.0f, 1.15f * lift);
         if (st == YUME_SHAPE_CAPSULE) {
             out_dir = out_dir - c.cap_axis * out_dir.Dot(c.cap_axis);
         }
@@ -191,21 +192,85 @@ inline bool push_point_out_of_collider(
         if (olen > 1e-4f) {
             out_dir /= olen;
             float alignment = normal.Dot(out_dir);
-            if (alignment < 0.05f) {
-                // Particle crossed past center to wrong/underneath side -> project onto top/exterior surface
-                JPH::Vec3 target = closest + out_dir * min_dist;
-                out_push = target - point;
+            if (alignment < -0.25f) {
+                // Deeply behind/underneath collider center -> project cleanly onto exterior/top surface.
+                // Safe against explosions because Step 5 applies inelastic normal velocity filtering!
+                out_push = (closest + out_dir * min_dist) - point;
                 return true;
             }
-            if (lift > 0.25f && alignment < 0.45f) {
-                // Smoothly guide lifted skirt over the top of the raised thigh
-                normal = (normal + out_dir * (0.60f * lift)).Normalized();
+            if (lift > 0.01f && alignment < 0.45f) {
+                // Smooth C1 blend toward top/exterior surface of raised thigh
+                float blend = clampf((0.45f - alignment) / 0.80f, 0.0f, 1.0f) * (0.55f * lift);
+                normal = (normal * (1.0f - blend) + out_dir * blend).Normalized();
             }
         }
     }
 
     out_push = (closest + normal * min_dist) - point;
     return true;
+}
+
+inline void record_particle_hit(XPBDParticle& p, const JPH::Vec3& push, const JPH::Vec3& collider_vel) {
+    float plen = push.Length();
+    if (plen > 1e-7f) {
+        p.hit_normal += push / plen;
+        p.hit_vel_accum += collider_vel;
+        p.hit_count += 1;
+    }
+    p.collided_this_step = 1;
+}
+
+// Enforce |pt.pos - head_pos| == length while keeping pt on/outside a colliding convex surface.
+// When pt was pushed toward head_pos along collider normal n (dist < length and (pt-head).dot(n) < 0),
+// sliding tangentially on the supporting plane satisfies BOTH exact bone length AND zero clipping!
+inline void project_bone_length_tangent(
+    const JPH::Vec3& head_pos,
+    XPBDParticle& pt,
+    float length) {
+    JPH::Vec3 d = pt.pos - head_pos;
+    float dist = d.Length();
+    if (dist <= 1e-6f) {
+        return;
+    }
+
+    if (pt.collided_this_step && pt.hit_normal.LengthSq() > 1e-8f) {
+        JPH::Vec3 n = pt.hit_normal.Normalized();
+        float dn = d.Dot(n);
+        if (dist < length && dn < 0.0f && (-dn) < length * 0.995f) {
+            JPH::Vec3 tang = d - n * dn;
+            float tlen = tang.Length();
+            bool valid_tang = false;
+            if (pt.has_outward && pt.outward_world.LengthSq() > 1e-6f) {
+                JPH::Vec3 out_t = pt.outward_world - n * pt.outward_world.Dot(n);
+                float olen = out_t.Length();
+                if (olen > 1e-4f) {
+                    out_t /= olen;
+                    if (tlen < length * 0.15f) {
+                        tang = out_t;
+                    } else {
+                        tang /= tlen;
+                        // Never slide a skirt bone backward into the pelvis against its outward tangent!
+                        float align = tang.Dot(out_t);
+                        if (align < 0.0f) {
+                            tang = (tang - out_t * align + out_t * 0.25f).Normalized();
+                        }
+                    }
+                    valid_tang = true;
+                }
+            }
+            if (!valid_tang && tlen > 1e-4f) {
+                tang /= tlen;
+                valid_tang = true;
+            }
+            if (valid_tang) {
+                float req_t = std::sqrt(std::max(0.0f, length * length - dn * dn));
+                pt.pos = head_pos + n * dn + tang * req_t;
+                return;
+            }
+        }
+    }
+
+    pt.pos = head_pos + (d / dist) * length;
 }
 
 } // namespace
@@ -493,6 +558,9 @@ int32_t YumeWorldImpl::rebuild_rig(
         JPH::Quat inv_parent = parent_rot.Conjugated();
         rb.rest_local_pos = inv_parent * (head_pos - parent_pos);
         rb.rest_local_rot = (inv_parent * bone_rot).Normalized();
+        rb.rest_from_root_rot = has_sim_parent
+            ? (mBones[rb.desc.parent_id].rest_from_root_rot * rb.rest_local_rot).Normalized()
+            : rb.rest_local_rot;
         rb.out_rot = bone_rot;
 
         // Share particle with parent's tail when bone is connected (or nearly connected) to parent tail
@@ -509,6 +577,8 @@ int32_t YumeWorldImpl::rebuild_rig(
             XPBDParticle hp{};
             hp.pos = head_pos;
             hp.prev_pos = head_pos;
+            hp.goal_pos = head_pos;
+            hp.prev_goal_pos = head_pos;
             hp.inv_mass = 0.0f; // Pinned at root / disconnected offset
             hp.radius = std::max(0.004f, rb.desc.radius);
             hp.root_bone_index = rb.root_bone_index;
@@ -658,7 +728,7 @@ void YumeWorldImpl::solve_particle_body_collisions(XPBDParticle& p) {
         JPH::Vec3 push;
         if (push_point_out_of_collider(p.pos, p.radius, c, p.has_outward != 0, p.outward_world, push)) {
             p.pos += push;
-            p.collided_this_step = 1;
+            record_particle_hit(p, push, c.lin_vel);
         }
     }
 }
@@ -674,6 +744,11 @@ void YumeWorldImpl::solve_edge_body_collisions(
     if (pa.has_outward) avg_out += pa.outward_world;
     if (pb.has_outward) avg_out += pb.outward_world;
 
+    // If pa is a pinned waist/root particle (inv_mass == 0), start edge check 35% down the bone
+    // so waist hip colliders never launch the distal skirt tip upward!
+    JPH::Vec3 seg_a = (pa.inv_mass <= 0.0f) ? (pa.pos + (pb.pos - pa.pos) * 0.35f) : pa.pos;
+    JPH::Vec3 seg_b = pb.pos;
+
     for (const auto& c : mBoneColliders) {
         if (!c.desc.enabled) {
             continue;
@@ -687,15 +762,14 @@ void YumeWorldImpl::solve_edge_body_collisions(
         JPH::Vec3 edge_pt;
 
         if (c.desc.shape_type == YUME_SHAPE_SPHERE) {
-            edge_pt = closest_point_on_segment(c.cur_pos, pa.pos, pb.pos, s);
+            edge_pt = closest_point_on_segment(c.cur_pos, seg_a, seg_b, s);
         } else if (c.desc.shape_type == YUME_SHAPE_CAPSULE) {
             float t = 0.0f;
             JPH::Vec3 col_pt;
-            closest_points_segment_segment(pa.pos, pb.pos, c.cap_a, c.cap_b, s, t, edge_pt, col_pt);
+            closest_points_segment_segment(seg_a, seg_b, c.cap_a, c.cap_b, s, t, edge_pt, col_pt);
         } else {
-            // Sample midpoint of edge for Box collider
             s = 0.5f;
-            edge_pt = (pa.pos + pb.pos) * 0.5f;
+            edge_pt = (seg_a + seg_b) * 0.5f;
         }
 
         JPH::Vec3 push;
@@ -704,18 +778,17 @@ void YumeWorldImpl::solve_edge_body_collisions(
             float wb = s * pb.inv_mass;
             float wsum = wa + wb;
             if (wsum > 1e-8f) {
-                // Scale correction so edge_pt actually reaches the surface:
-                // delta_edge = (1-s)*delta_a + s*delta_b = push * ( (1-s)*wa + s*wb ) / wsum
-                float eff = ((1.0f - s) * wa + s * wb) / wsum;
-                float gain = (eff > 0.25f) ? (1.0f / eff) : 1.0f;
-                gain = clampf(gain, 1.0f, 2.0f);
+                // Smooth damped projection (no 2x overshoot ping-pong!)
+                constexpr float kEdgeRelax = 0.65f;
                 if (pa.inv_mass > 0.0f) {
-                    pa.pos += push * ((wa / wsum) * gain);
-                    pa.collided_this_step = 1;
+                    JPH::Vec3 da = push * ((wa / wsum) * kEdgeRelax);
+                    pa.pos += da;
+                    record_particle_hit(pa, push, c.lin_vel);
                 }
                 if (pb.inv_mass > 0.0f) {
-                    pb.pos += push * ((wb / wsum) * gain);
-                    pb.collided_this_step = 1;
+                    JPH::Vec3 db = push * ((wb / wsum) * kEdgeRelax);
+                    pb.pos += db;
+                    record_particle_hit(pb, push, c.lin_vel);
                 }
             }
         }
@@ -733,8 +806,9 @@ void YumeWorldImpl::solve_particle_world_collisions(XPBDParticle& p) {
         if ((p.collision_mask & flayer) != 0) {
             float min_z = mFloor.z_height + p.radius;
             if (p.pos.GetZ() < min_z) {
+                float dz = min_z - p.pos.GetZ();
                 p.pos.SetZ(min_z);
-                p.collided_this_step = 1;
+                record_particle_hit(p, JPH::Vec3(0.0f, 0.0f, dz), JPH::Vec3::sZero());
             }
         }
     }
@@ -757,8 +831,9 @@ void YumeWorldImpl::solve_particle_world_collisions(XPBDParticle& p) {
         for (const JPH::CollideShapeResult& hit : collector.mHits) {
             if (hit.mPenetrationDepth > 0.0f && hit.mPenetrationAxis.LengthSq() > 1e-10f) {
                 JPH::Vec3 n = -hit.mPenetrationAxis.Normalized();
-                p.pos += n * hit.mPenetrationDepth;
-                p.collided_this_step = 1;
+                JPH::Vec3 dp = n * hit.mPenetrationDepth;
+                p.pos += dp;
+                record_particle_hit(p, dp, JPH::Vec3::sZero());
             }
         }
     }
@@ -801,6 +876,21 @@ void YumeWorldImpl::step(
         }
     }
 
+    // Precompute collider linear velocities once per frame (clamped against teleports)
+    if (collider_transforms) {
+        const float inv_dt = 1.0f / dt;
+        for (size_t i = 0; i < mBoneColliders.size(); ++i) {
+            RuntimeCollider& rc = mBoneColliders[i];
+            JPH::Vec3 tp = to_jolt_vec3(collider_transforms[i].pos);
+            JPH::Vec3 lv = (tp - rc.prev_pos) * inv_dt;
+            float lsq = lv.LengthSq();
+            if (lsq > 100.0f) {
+                lv *= (10.0f / std::sqrt(lsq));
+            }
+            rc.lin_vel = lv;
+        }
+    }
+
     // Run XPBD substeps
     for (int32_t s = 1; s <= steps; ++s) {
         float alpha = static_cast<float>(s) / static_cast<float>(steps);
@@ -822,42 +912,72 @@ void YumeWorldImpl::step(
             }
         }
 
-        // 2. Interpolate kinematic root parents & compute topological goal poses
+        // 2. Interpolate kinematic root parents & compute topological local-parent goal poses
+        // For child bones (parent_id >= 0), goal_rot is relative to the parent's LIVE simulated
+        // orientation (SpringBone / XPBD local bending stiffness), so long hair chains drape and
+        // cascade naturally under gravity when the head tilts or turns instead of sticking out stiffly!
         for (size_t i = 0; i < mBones.size(); ++i) {
             RuntimeBone& rb = mBones[i];
             JPH::Vec3 ppos = JPH::Vec3::sZero();
             JPH::Quat prot = JPH::Quat::sIdentity();
 
             if (rb.desc.parent_id >= 0 && rb.desc.parent_id < static_cast<int32_t>(i)) {
-                ppos = mBones[rb.desc.parent_id].goal_head;
-                prot = mBones[rb.desc.parent_id].goal_rot;
-            } else if (kinematic_parents) {
-                JPH::Vec3 tp = to_jolt_vec3(kinematic_parents[i].pos);
-                JPH::Quat tq = to_jolt_quat(kinematic_parents[i].rot);
-                ppos = rb.prev_parent_pos + (tp - rb.prev_parent_pos) * alpha;
-                prot = rb.prev_parent_rot.SLERP(tq, alpha);
-                rb.cur_parent_pos = ppos;
-                rb.cur_parent_rot = prot;
+                const RuntimeBone& parent = mBones[rb.desc.parent_id];
+                prot = parent.out_rot;
+                if (rb.head_is_parent_tail) {
+                    rb.goal_head = mParticles[rb.head_particle].pos;
+                } else {
+                    rb.goal_head = mParticles[parent.head_particle].pos + prot * rb.rest_local_pos;
+                }
+            } else {
+                if (kinematic_parents) {
+                    JPH::Vec3 tp = to_jolt_vec3(kinematic_parents[i].pos);
+                    JPH::Quat tq = to_jolt_quat(kinematic_parents[i].rot);
+                    ppos = rb.prev_parent_pos + (tp - rb.prev_parent_pos) * alpha;
+                    prot = rb.prev_parent_rot.SLERP(tq, alpha);
+                    rb.cur_parent_pos = ppos;
+                    rb.cur_parent_rot = prot;
+                }
+                rb.goal_head = ppos + prot * rb.rest_local_pos;
             }
 
-            rb.goal_head = ppos + prot * rb.rest_local_pos;
-            rb.goal_rot = (prot * rb.rest_local_rot * flow_quats[i]).Normalized();
+            JPH::Quat local_goal_rot = (prot * rb.rest_local_rot * flow_quats[i]).Normalized();
+            if (rb.desc.parent_id >= 0 && rb.root_bone_index >= 0 && rb.desc.use_physics) {
+                // Cohesive hair/chain "pose-back": blend local-parent continuation (drapes under tilt)
+                // with root kinematic hairstyle silhouette (prevents wet-string curling & whip spirals!)
+                JPH::Quat kin_rot = (mBones[rb.root_bone_index].cur_parent_rot * rb.rest_from_root_rot * flow_quats[i]).Normalized();
+                float pose_back = clampf(
+                    rb.desc.stiffness * 0.55f / (1.0f + 0.25f * static_cast<float>(rb.desc.chain_depth)),
+                    0.0f, 0.35f);
+                rb.goal_rot = (pose_back > 1e-4f) ? local_goal_rot.SLERP(kin_rot, pose_back) : local_goal_rot;
+            } else {
+                rb.goal_rot = local_goal_rot;
+            }
             float length = std::max(0.01f, rb.desc.length);
             JPH::Vec3 goal_tail = rb.goal_head + rb.goal_rot * JPH::Vec3(0.0f, length, 0.0f);
 
-            // Pin ONLY kinematic root head particles (parent_id < 0).
-            // Disconnected child head particles follow their simulated parent inside the solver!
-            if (!rb.head_is_parent_tail && rb.head_particle >= 0 && rb.desc.parent_id < 0) {
-                mParticles[rb.head_particle].pos = rb.goal_head;
-                mParticles[rb.head_particle].prev_pos = rb.goal_head;
-                mParticles[rb.head_particle].goal_pos = rb.goal_head;
+            // Keep both kinematic root heads AND disconnected child heads synced (never leave goal_pos at 0,0,0!)
+            if (!rb.head_is_parent_tail && rb.head_particle >= 0) {
+                XPBDParticle& hp = mParticles[rb.head_particle];
+                hp.vel = (rb.desc.parent_id >= 0)
+                    ? ((rb.goal_head - hp.goal_pos) / sub_dt)
+                    : JPH::Vec3::sZero();
+                hp.pos = rb.goal_head;
+                hp.prev_pos = rb.goal_head;
+                hp.goal_pos = rb.goal_head;
             }
             if (rb.tail_particle >= 0) {
                 XPBDParticle& tp = mParticles[rb.tail_particle];
-                JPH::Vec3 gvel = (goal_tail - tp.prev_goal_pos) / sub_dt;
-                float gv_sq = gvel.LengthSq();
-                if (gv_sq > 225.0f) { // Clamp > 15 m/s teleport spikes
-                    gvel *= (15.0f / std::sqrt(gv_sq));
+                JPH::Vec3 gvel = (rb.desc.parent_id >= 0 && rb.head_particle >= 0)
+                    ? mParticles[rb.head_particle].vel
+                    : ((goal_tail - tp.prev_goal_pos) / sub_dt);
+                // Smoothly saturate sudden jerky parent motions so fast viewport posing / sudden turns
+                // never whip hair chains like string, while preserving ~85-95% of normal smooth motion!
+                float gspd = gvel.Length();
+                if (gspd > 1e-4f) {
+                    constexpr float kSoftRefSpeed = 2.8f;
+                    float sat_spd = gspd / (1.0f + gspd / kSoftRefSpeed);
+                    gvel *= (sat_spd / gspd);
                 }
                 tp.goal_vel = gvel;
                 tp.prev_goal_pos = goal_tail;
@@ -869,22 +989,23 @@ void YumeWorldImpl::step(
         }
 
         // 3. Implicit damped harmonic oscillator with RELATIVE structural damping (goal_vel)
-        // Structural damping damps (vel - goal_vel), so bones carry real parent momentum
-        // and finish their natural inertia follow-through when the body stops!
-        // Air drag damps absolute world velocity for realistic wind/drag feel.
+        //    and quadratic aerodynamic air drag (silky at slow speed, cushioned against sudden jerks!)
         for (auto& p : mParticles) {
             p.collided_this_step = 0;
+            p.hit_normal = JPH::Vec3::sZero();
+            p.hit_vel_accum = JPH::Vec3::sZero();
+            p.hit_count = 0;
             if (p.inv_mass <= 0.0f) {
                 p.pos = p.goal_pos;
                 p.prev_pos = p.goal_pos;
-                p.vel = JPH::Vec3::sZero();
                 continue;
             }
 
-            float w = 2.0f + p.stiffness * 26.0f;
+            float w = 1.8f + p.stiffness * 22.0f;
             float zeta = 0.12f + p.damping * 1.48f;
             float c_struct = 2.0f * zeta * w;
-            float c_air = p.air_drag * 3.5f;
+            float speed = p.vel.Length();
+            float c_air = p.air_drag * (3.5f + 5.0f * speed);
             float k = w * w;
 
             JPH::Vec3 accel = mGravity * p.gravity_scale + p.wind_accel;
@@ -912,17 +1033,17 @@ void YumeWorldImpl::step(
                 }
 
                 float length = std::max(0.01f, rb.desc.length);
-                JPH::Vec3 d = pt.pos - ph.pos;
-                float dist = d.Length();
-                if (dist > 1e-6f) {
-                    float err = dist - length;
-                    JPH::Vec3 corr = (d / dist) * err;
-                    if (ph.inv_mass <= 0.0f) {
-                        pt.pos -= corr;
-                    } else {
-                        // Weight more on child so waist roots stay steady while tips follow cleanly
-                        float wh = ph.inv_mass * 0.25f;
-                        float wt = pt.inv_mass * 0.75f;
+                if (ph.inv_mass <= 0.0f) {
+                    project_bone_length_tangent(ph.pos, pt, length);
+                } else {
+                    JPH::Vec3 d = pt.pos - ph.pos;
+                    float dist = d.Length();
+                    if (dist > 1e-6f) {
+                        float err = dist - length;
+                        JPH::Vec3 corr = (d / dist) * err;
+                        // Weight strongly on child so distal hair tips never yank roots into zig-zag waves
+                        float wh = ph.inv_mass * 0.12f;
+                        float wt = pt.inv_mass * 0.88f;
                         float wsum = wh + wt;
                         ph.pos += corr * (wh / wsum);
                         pt.pos -= corr * (wt / wsum);
@@ -950,8 +1071,9 @@ void YumeWorldImpl::step(
                 if (ang > limit) {
                     JPH::Vec3 axis = ref_dir.Cross(cur_dir);
                     if (axis.LengthSq() > 1e-8f) {
-                        // Soft elastic cone limit so short bones (chest) decelerate smoothly instead of hitting a hard wall
-                        float soft_ang = limit + (ang - limit) * 0.40f;
+                        // Tight smooth cone on chain segments (no string kinks), plush cushion on roots (chest)
+                        float softness = (rb.desc.parent_id >= 0) ? 0.10f : 0.20f;
+                        float soft_ang = limit + (ang - limit) * softness;
                         JPH::Quat q_lim = JPH::Quat::sRotation(axis.Normalized(), soft_ang);
                         JPH::Vec3 clamped_dir = q_lim * ref_dir;
                         pt.pos = ph.pos + clamped_dir * cur_len;
@@ -970,15 +1092,18 @@ void YumeWorldImpl::step(
                 if (dist < 1e-6f) continue;
 
                 float target = dist;
+                float eff_stiff = clampf(ln.stiffness, 0.05f, 1.0f);
                 if (dist < ln.min_dist) {
                     target = ln.min_dist;
                 } else if (dist > ln.max_dist) {
                     target = ln.max_dist;
+                    // Softer stretch limit so lifting one leg 90 deg doesn't yank back skirt bones upward
+                    eff_stiff *= 0.35f;
                 } else {
                     continue;
                 }
 
-                float err = (dist - target) * clampf(ln.stiffness, 0.05f, 1.0f);
+                float err = (dist - target) * eff_stiff;
                 JPH::Vec3 corr = (d / dist) * err;
                 float wsum = pa.inv_mass + pb.inv_mass;
                 if (wsum > 1e-8f) {
@@ -1033,33 +1158,76 @@ void YumeWorldImpl::step(
             }
         }
 
-        // Final exact length pass (root to tip) + surface safety push so length never clips back inside thigh
+        // Final exact length pass (root to tip) + surface safety push + live orientation update
         for (size_t i = 0; i < mBones.size(); ++i) {
-            const RuntimeBone& rb = mBones[i];
-            if (!rb.desc.use_physics) continue;
+            RuntimeBone& rb = mBones[i];
+            JPH::Quat prot = (rb.desc.parent_id >= 0 && rb.desc.parent_id < static_cast<int32_t>(i))
+                ? mBones[rb.desc.parent_id].out_rot
+                : rb.cur_parent_rot;
+            JPH::Quat base_rot = (prot * rb.rest_local_rot * flow_quats[i]).Normalized();
+
+            if (!rb.desc.use_physics) {
+                rb.out_rot = base_rot;
+                continue;
+            }
+
             XPBDParticle& ph = mParticles[rb.head_particle];
             XPBDParticle& pt = mParticles[rb.tail_particle];
-            float length = std::max(0.01f, rb.desc.length);
-            JPH::Vec3 d = pt.pos - ph.pos;
-            float dist = d.Length();
-            if (dist > 1e-6f) {
-                pt.pos = ph.pos + (d / dist) * length;
+
+            // Keep disconnected child head anchored to its parent's freshly updated live orientation!
+            if (!rb.head_is_parent_tail && rb.desc.parent_id >= 0 && rb.desc.parent_id < static_cast<int32_t>(i)) {
+                const RuntimeBone& pb = mBones[rb.desc.parent_id];
+                ph.pos = mParticles[pb.head_particle].pos + pb.out_rot * rb.rest_local_pos;
             }
+
+            float length = std::max(0.01f, rb.desc.length);
+            project_bone_length_tangent(ph.pos, pt, length);
             if (pt.use_collisions) {
                 solve_particle_body_collisions(pt);
                 solve_particle_world_collisions(pt);
-                // Re-normalize length onto tangent after safety push
-                d = pt.pos - ph.pos;
-                dist = d.Length();
-                if (dist > 1e-6f) {
-                    pt.pos = ph.pos + (d / dist) * length;
+                // Slide along collider supporting plane to preserve exact bone length AND zero clipping!
+                project_bone_length_tangent(ph.pos, pt, length);
+            }
+
+            // Final swing cone guard for non-colliding bones (prevents hair kinks on violent jerks!)
+            float limit = clampf(rb.desc.swing_limit_rad, 0.05f, 3.10f);
+            if (!pt.collided_this_step && limit < 3.05f) {
+                JPH::Vec3 ref_dir = (base_rot * JPH::Vec3(0.0f, 1.0f, 0.0f)).Normalized();
+                JPH::Vec3 cur = pt.pos - ph.pos;
+                float cur_len = cur.Length();
+                if (cur_len > 1e-6f) {
+                    JPH::Vec3 cur_dir = cur / cur_len;
+                    float cos_ang = clampf(ref_dir.Dot(cur_dir), -1.0f, 1.0f);
+                    float ang = std::acos(cos_ang);
+                    if (ang > limit) {
+                        JPH::Vec3 axis = ref_dir.Cross(cur_dir);
+                        if (axis.LengthSq() > 1e-8f) {
+                            float softness = (rb.desc.parent_id >= 0) ? 0.08f : 0.16f;
+                            float clamped_ang = limit + (ang - limit) * softness;
+                            JPH::Quat q_lim = JPH::Quat::sRotation(axis.Normalized(), clamped_ang);
+                            pt.pos = ph.pos + (q_lim * ref_dir) * length;
+                        }
+                    }
                 }
+            }
+
+            // Update live out_rot immediately so child bones in this pass see exact parent orientation
+            JPH::Vec3 sim_dir = pt.pos - ph.pos;
+            float slen = sim_dir.Length();
+            if (slen > 1e-6f) {
+                sim_dir /= slen;
+                JPH::Vec3 base_dir = (base_rot * JPH::Vec3(0.0f, 1.0f, 0.0f)).Normalized();
+                JPH::Quat q_swing = JPH::Quat::sFromTo(base_dir, sim_dir);
+                JPH::Quat out_q = (q_swing * base_rot).Normalized();
+                rb.out_rot = is_finite_quat(out_q) ? out_q : base_rot;
+            } else {
+                rb.out_rot = base_rot;
             }
         }
 
-        // 5. Update velocities from XPBD displacement with collision friction & safety clamp
+        // 5. Update velocities from XPBD displacement with inelastic normal velocity filtering
         const float inv_sub_dt = 1.0f / sub_dt;
-        constexpr float kMaxSpeed = 12.0f;
+        constexpr float kMaxSpeed = 6.0f;
         for (auto& p : mParticles) {
             if (p.inv_mass <= 0.0f) continue;
             if (!is_finite_vec3(p.pos)) {
@@ -1068,7 +1236,22 @@ void YumeWorldImpl::step(
                 continue;
             }
             JPH::Vec3 v = (p.pos - p.prev_pos) * inv_sub_dt;
-            if (p.collided_this_step) {
+            if (p.collided_this_step && p.hit_count > 0 && p.hit_normal.LengthSq() > 1e-8f) {
+                JPH::Vec3 n = p.hit_normal.Normalized();
+                JPH::Vec3 c_vel = p.hit_vel_accum / static_cast<float>(p.hit_count);
+                JPH::Vec3 v_rel = v - c_vel;
+                float vn = v_rel.Dot(n);
+                // Kill phantom outward launch energy AND inward bounce while preserving collider ride-along
+                if (vn > 0.0f) {
+                    v_rel -= n * (vn * 0.96f);
+                } else {
+                    v_rel -= n * vn;
+                }
+                // Apply Coulomb-like tangential collision friction
+                JPH::Vec3 vt = v_rel - n * v_rel.Dot(n);
+                v_rel -= vt * clampf(p.friction * 0.70f, 0.0f, 0.95f);
+                v = c_vel + v_rel;
+            } else if (p.collided_this_step) {
                 v *= (1.0f - p.friction * 0.65f);
             }
             float spd_sq = v.LengthSq();

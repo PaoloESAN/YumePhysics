@@ -69,7 +69,10 @@ struct XPBDParticle {
     uint8_t self_collision = 0;
     uint8_t has_outward = 0;
     uint8_t collided_this_step = 0;
+    int32_t hit_count = 0;
     int32_t root_bone_index = -1; // Index of kinematic root bone for outward reference
+    JPH::Vec3 hit_normal = JPH::Vec3::sZero();
+    JPH::Vec3 hit_vel_accum = JPH::Vec3::sZero();
     JPH::Vec3 outward_local = JPH::Vec3::sZero();
     JPH::Vec3 outward_world = JPH::Vec3::sZero();
     JPH::Vec3 goal_pos = JPH::Vec3::sZero();
@@ -88,6 +91,8 @@ struct RuntimeBone {
     // Local rest offset relative to parent
     JPH::Vec3 rest_local_pos = JPH::Vec3::sZero();
     JPH::Quat rest_local_rot = JPH::Quat::sIdentity();
+    // Cumulative rest rotation relative to kinematic root parent (for cohesive hair pose-back)
+    JPH::Quat rest_from_root_rot = JPH::Quat::sIdentity();
 
     // Cached previous kinematic parent transform for smooth substep interpolation
     JPH::Vec3 prev_parent_pos = JPH::Vec3::sZero();
@@ -108,6 +113,7 @@ struct RuntimeCollider {
     // Substep-interpolated pose
     JPH::Vec3 cur_pos = JPH::Vec3::sZero();
     JPH::Quat cur_rot = JPH::Quat::sIdentity();
+    JPH::Vec3 lin_vel = JPH::Vec3::sZero();
     JPH::Vec3 cap_a = JPH::Vec3::sZero();
     JPH::Vec3 cap_b = JPH::Vec3::sZero();
     JPH::Vec3 cap_axis = JPH::Vec3(0.0f, 1.0f, 0.0f);

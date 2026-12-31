@@ -254,9 +254,12 @@ class YUME_OT_remove_selected(bpy.types.Operator):
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
+        arm = context.active_object
         bones = _get_selected_pose_bones(context)
         for pb in bones:
             pb.yume_enabled = False
+        if arm and arm.type == 'ARMATURE' and bones:
+            simulation.restore_conflicting_constraints(arm, [pb.name for pb in bones])
         simulation.mark_all_dirty()
         _redraw_view3d(context)
         return {'FINISHED'}
@@ -275,6 +278,7 @@ class YUME_OT_remove_all(bpy.types.Operator):
         simulation.get_manager().restore_base_pose(arm)
         for pb in arm.pose.bones:
             pb.yume_enabled = False
+        simulation.restore_conflicting_constraints(arm)
         arm.data.yume_layers.clear()
         arm.data.yume_layer_index = 0
         simulation.mark_all_dirty()
@@ -307,9 +311,13 @@ class YUME_OT_layer_remove(bpy.types.Operator):
             return {'CANCELLED'}
         idx = arm.data.yume_layer_index
         lname = arm.data.yume_layers[idx].name
+        removed_names = []
         for pb in arm.pose.bones:
             if pb.yume_enabled and pb.yume_layer == lname:
                 pb.yume_enabled = False
+                removed_names.append(pb.name)
+        if removed_names:
+            simulation.restore_conflicting_constraints(arm, removed_names)
         arm.data.yume_layers.remove(idx)
         arm.data.yume_layer_index = max(0, min(idx, len(arm.data.yume_layers) - 1))
         simulation.mark_all_dirty()

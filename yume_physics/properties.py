@@ -425,7 +425,7 @@ class YUME_SceneSettings(bpy.types.PropertyGroup):
     ui_show_flow: BoolProperty(name="Flow", default=False)
     ui_show_layer_col: BoolProperty(name="Layer Collisions", default=False)
     ui_show_col_settings: BoolProperty(name="Collider Settings", default=False)
-    ui_show_scene_cols: BoolProperty(name="Scene Object Colliders", default=False)
+    ui_show_scene_cols: BoolProperty(name="Scene Object Colliders", default=True)
 
     # UI & Viewport helpers
     show_advanced: BoolProperty(

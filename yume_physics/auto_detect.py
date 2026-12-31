@@ -7,10 +7,10 @@ CATEGORY_TOKEN_RULES: List[Tuple[str, Set[str]]] = [
     ("Hair", {"hair", "hairs", "bang", "bangs", "ahoge", "ponytail", "twintail", "braid", "strand", "lock", "fringe", "mane"}),
     ("Skirt", {"skirt", "dress", "hem", "apron", "pleat"}),
     ("Tail", {"tail", "tails"}),
-    ("Clothes", {"cape", "cloak", "coat", "sleeve", "ribbon", "bow", "bowknot", "scarf", "tie", "cloth", "belt", "flap", "tassel", "frill", "collar", "cuff", "drape"}),
+    ("Clothes", {"cape", "cloak", "coat", "sleeve", "ribbon", "bow", "bowknot", "scarf", "shawl", "sash", "tie", "cloth", "belt", "flap", "tassel", "frill", "collar", "cuff", "drape", "string", "cord", "lace", "tailcoat", "coattail"}),
     ("Chest", {"breast", "breasts", "boob", "boobs", "bust", "oppai"}),
     ("Ears", {"ear", "ears"}),
-    ("Accessories", {"earring", "pendant", "charm", "bell", "wing", "wings", "feather", "antenna", "chain"}),
+    ("Accessories", {"earring", "pendant", "charm", "bell", "wing", "wings", "feather", "antenna", "chain", "brooch", "accessory", "ornament"}),
 ]
 
 # Tokens that indicate control/mechanical/helper bones to skip during auto-detect
@@ -75,9 +75,15 @@ def detect_physics_candidates(arm_obj) -> Dict[str, List[str]]:
         cat = classify_bone_name(pb.name)
         if not cat:
             continue
-        # Skip hub/container bones (e.g. "Skirt_JNT" with 8 skirt chains attached)
+        # Skip hub/container bones (e.g. "Skirt_JNT" with 8 skirt chains attached,
+        # or rigid shoulder/collar hubs like "+ShawlFC01.L" with 3 leaf flaps)
         if len(pb.children) >= 4:
             continue
+        if cat == "Clothes" and len(pb.children) >= 3 and pb.bone.length < 0.08:
+            continue
+        if cat == "Clothes" and len(pb.children) == 0 and pb.parent is not None:
+            if len(pb.parent.children) >= 3 and pb.parent.bone.length < 0.08:
+                continue
         # Skip skin corrective bones parented to arm/leg Twist bones (e.g. Alice Skn_L_Sleeve_01..03)
         if pb.parent is not None and "twist" in pb.parent.name.lower():
             continue

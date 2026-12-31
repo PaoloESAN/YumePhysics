@@ -306,6 +306,10 @@ class SimulationManager:
             if not st.world_ptr:
                 return False
 
+        # Non-destructively mute conflicting rig auto-skirt TRANSFORM constraints on active physics bones
+        # (restored automatically on Remove Selected / Clear Rig / Remove Layer!)
+        sync_conflicting_constraints(arm_obj)
+
         self._sync_environment(lib, st.world_ptr, scene, depsgraph, arm_obj)
         st.kinematic_scene_handles = colliders.upload_scene_colliders_to_world(
             lib, st.world_ptr, scene, depsgraph
@@ -537,8 +541,8 @@ class SimulationManager:
                     ln.bone_a = pair[0]
                     ln.bone_b = pair[1]
                     ln.rest_distance = float(d)
-                    ln.min_factor = 0.75
-                    ln.max_factor = 1.28
+                    ln.min_factor = 0.78
+                    ln.max_factor = 1.48
                     ln.stiffness = float(layer.cloth_link_stiffness)
                     ln.damping = 0.50
                     ln.is_cloth_edge = 1
@@ -559,9 +563,9 @@ class SimulationManager:
                                 sl.bone_a = dpair[0]
                                 sl.bone_b = dpair[1]
                                 sl.rest_distance = float(dd)
-                                sl.min_factor = 0.75
-                                sl.max_factor = 1.32
-                                sl.stiffness = float(layer.cloth_link_stiffness) * 0.35
+                                sl.min_factor = 0.78
+                                sl.max_factor = 1.55
+                                sl.stiffness = float(layer.cloth_link_stiffness) * 0.30
                                 sl.damping = 0.50
                                 sl.is_cloth_edge = 0
                                 lateral_links.append(sl)
@@ -964,6 +968,67 @@ _MANAGER = SimulationManager()
 
 def get_manager() -> SimulationManager:
     return _MANAGER
+
+
+def _get_muted_set(arm_obj) -> set:
+    raw = arm_obj.get("_yume_muted_transforms", "")
+    if not isinstance(raw, str) or not raw:
+        return set()
+    return {s for s in raw.split("||") if s}
+
+
+def _set_muted_set(arm_obj, entries: set) -> None:
+    if entries:
+        arm_obj["_yume_muted_transforms"] = "||".join(sorted(entries))
+    elif "_yume_muted_transforms" in arm_obj:
+        del arm_obj["_yume_muted_transforms"]
+
+
+def sync_conflicting_constraints(arm_obj) -> None:
+    """Temporarily mute rig auto-skirt TRANSFORM constraints on active physics bones so they
+    never double-rotate or invert skirts on top of Yume Physics. Never deletes any constraint."""
+    if not arm_obj or arm_obj.type != 'ARMATURE':
+        return
+    enabled_layers = {l.name for l in arm_obj.data.yume_layers if l.enabled}
+    muted = _get_muted_set(arm_obj)
+    changed = False
+
+    for pb in arm_obj.pose.bones:
+        if pb.yume_enabled and pb.yume_layer in enabled_layers:
+            for c in pb.constraints:
+                if c.type == 'TRANSFORM' and not c.mute:
+                    c.mute = True
+                    muted.add(f"{pb.name}::{c.name}")
+                    changed = True
+
+    if changed:
+        _set_muted_set(arm_obj, muted)
+
+
+def restore_conflicting_constraints(arm_obj, bone_names: Optional[List[str]] = None) -> None:
+    """Restore any TRANSFORM constraints that Yume Physics temporarily muted."""
+    if not arm_obj or arm_obj.type != 'ARMATURE':
+        return
+    muted = _get_muted_set(arm_obj)
+    if not muted:
+        return
+    target_set = set(bone_names) if bone_names is not None else None
+    remaining = set()
+
+    for key in muted:
+        if "::" not in key:
+            continue
+        bname, cname = key.split("::", 1)
+        if target_set is not None and bname not in target_set:
+            remaining.add(key)
+            continue
+        pb = arm_obj.pose.bones.get(bname)
+        if pb is not None:
+            c = pb.constraints.get(cname)
+            if c is not None and c.type == 'TRANSFORM':
+                c.mute = False
+
+    _set_muted_set(arm_obj, remaining)
 
 
 def mark_all_dirty() -> None:
