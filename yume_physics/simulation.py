@@ -148,7 +148,9 @@ class SimulationManager:
     def __init__(self):
         self.states: Dict[str, ArmatureSimState] = {}
         self.realtime_active: bool = False
+        self.realtime_paused: bool = False
         self.realtime_start_time: float = 0.0
+        self.realtime_elapsed: float = 0.0
         self.last_realtime_tick: float = 0.0
         self.last_frame: Optional[int] = None
         self._is_stepping: bool = False
@@ -166,6 +168,9 @@ class SimulationManager:
             st.world_ptr = None
         self.states.clear()
         self.last_frame = None
+        self.realtime_active = False
+        self.realtime_paused = False
+        self.realtime_elapsed = 0.0
 
     def _get_or_create_state(self, arm_obj) -> ArmatureSimState:
         st = self.states.get(arm_obj.name)
@@ -246,8 +251,10 @@ class SimulationManager:
         pos, rot, _ = m.decompose()
         return pos, rot.normalized()
 
-    def _bone_world_pose(self, arm_obj, pb) -> Tuple[Vector, Quaternion]:
-        m = arm_obj.matrix_world @ pb.matrix
+    def _bone_world_pose(self, arm_obj, pb, depsgraph=None) -> Tuple[Vector, Quaternion]:
+        src_arm = arm_obj.evaluated_get(depsgraph) if depsgraph is not None else arm_obj
+        eval_pb = src_arm.pose.bones.get(pb.name) if src_arm is not arm_obj else pb
+        m = src_arm.matrix_world @ (eval_pb.matrix if eval_pb is not None else pb.matrix)
         pos, rot, _ = m.decompose()
         return pos, rot.normalized()
 
@@ -551,7 +558,7 @@ class SimulationManager:
             cd.collision_layer = 1 << max(0, min(15, int(c.collision_group) - 1))
             cd.enabled = 1
 
-            c_pos, c_rot = colliders.compute_bone_collider_world_transform(arm_obj, c)
+            c_pos, c_rot = colliders.compute_bone_collider_world_transform(arm_obj, c, depsgraph)
             self._fill_transform(col_rest[ci], c_pos, c_rot)
 
         rc = lib.yume_world_rebuild_rig(
@@ -654,11 +661,14 @@ class SimulationManager:
         self.reset_armature(scene, depsgraph, arm_obj, restore_pose=False)
         return rc == 0
 
-    def save_base_pose(self, arm_obj) -> None:
+    def save_base_pose(self, arm_obj, overwrite: bool = True) -> None:
         st = self._get_or_create_state(arm_obj)
-        st.saved_base_rotations.clear()
+        if overwrite:
+            st.saved_base_rotations.clear()
         for pb in arm_obj.pose.bones:
             if not pb.yume_enabled:
+                continue
+            if not overwrite and pb.name in st.saved_base_rotations:
                 continue
             mode = pb.rotation_mode
             if mode == 'QUATERNION':
@@ -715,7 +725,7 @@ class SimulationManager:
             pb = arm_obj.pose.bones.get(bname)
             if pb is None:
                 continue
-            b_pos, b_rot = self._bone_world_pose(arm_obj, pb)
+            b_pos, b_rot = self._bone_world_pose(arm_obj, pb, depsgraph)
             self._fill_transform(bone_tfs[i], b_pos, b_rot)
             p_pos, p_rot = self._parent_world_pose(arm_obj, pb, depsgraph)
             self._fill_transform(st.kparent_buf[i], p_pos, p_rot)
@@ -914,30 +924,71 @@ class SimulationManager:
         finally:
             self._is_stepping = False
 
-    def bake_armature(self, context, arm_obj, layer_names: Optional[List[str]] = None) -> int:
-        """Safe frame-sampling bake with optional pre-roll. Never touches foreign constraints."""
+    @staticmethod
+    def _iter_action_fcurves(arm_obj, action):
+        if action is None:
+            return []
+        fcurves = getattr(action, "fcurves", None)
+        if fcurves is not None:
+            return list(fcurves)
+        slot = getattr(getattr(arm_obj, "animation_data", None), "action_slot", None)
+        out = []
+        for layer in getattr(action, "layers", ()):
+            for strip in getattr(layer, "strips", ()):
+                cbag = strip.channelbag(slot) if (slot is not None and hasattr(strip, "channelbag")) else None
+                if cbag is not None:
+                    out.extend(cbag.fcurves)
+                else:
+                    for cb in getattr(strip, "channelbags", ()):
+                        out.extend(cb.fcurves)
+        return out
+
+    def bake_armature(
+        self,
+        context,
+        arm_obj,
+        layer_names: Optional[List[str]] = None,
+        bone_names: Optional[List[str]] = None,
+        frame_start: Optional[int] = None,
+        frame_end: Optional[int] = None,
+        frame_step: int = 1,
+        preroll: Optional[int] = None,
+        use_loop: Optional[bool] = None,
+        overwrite_range: bool = True,
+        mute_layers: bool = True,
+    ) -> int:
+        """Safe frame-sampling bake with custom range, step, target scope, and optional pre-roll/loop."""
         scene = context.scene
         depsgraph = context.evaluated_depsgraph_get()
         fps = scene.render.fps / max(1e-5, scene.render.fps_base)
         dt = 1.0 / fps
 
-        if scene.use_preview_range:
-            f_start = scene.frame_preview_start
-            f_end = scene.frame_preview_end
+        if frame_start is None:
+            f_start = scene.frame_preview_start if scene.use_preview_range else scene.frame_start
         else:
-            f_start = scene.frame_start
-            f_end = scene.frame_end
+            f_start = int(frame_start)
+        if frame_end is None:
+            f_end = scene.frame_preview_end if scene.use_preview_range else scene.frame_end
+        else:
+            f_end = int(frame_end)
+        if f_end < f_start:
+            f_start, f_end = f_end, f_start
 
-        preroll = int(scene.yume_settings.bake_preroll)
-        use_loop = bool(scene.yume_settings.bake_loop)
+        step = max(1, int(frame_step))
+        eff_preroll = max(0, int(scene.yume_settings.bake_preroll if preroll is None else preroll))
+        eff_loop = bool(scene.yume_settings.bake_loop if use_loop is None else use_loop)
         orig_frame = scene.frame_current
 
         # Collect target pose bones
+        layer_set = set(layer_names) if layer_names is not None else None
+        bone_set = set(bone_names) if bone_names is not None else None
         target_bones = []
         for pb in arm_obj.pose.bones:
             if not pb.yume_enabled:
                 continue
-            if layer_names is not None and pb.yume_layer not in layer_names:
+            if bone_set is not None and pb.name not in bone_set:
+                continue
+            if layer_set is not None and pb.yume_layer not in layer_set:
                 continue
             layer = self._find_layer(arm_obj, pb.yume_layer)
             if layer and layer.enabled and (layer.use_physics or layer.use_flow):
@@ -951,6 +1002,29 @@ class SimulationManager:
             arm_obj.animation_data_create()
         if arm_obj.animation_data.action is None:
             arm_obj.animation_data.action = bpy.data.actions.new(name=f"{arm_obj.name}_YumeBaked")
+        action = arm_obj.animation_data.action
+
+        # Optionally clear existing rotation keyframes inside [f_start..f_end] on target bones
+        if overwrite_range and action is not None:
+            rot_paths = set()
+            for pb in target_bones:
+                esc = pb.name.replace("\\", "\\\\").replace('"', '\\"')
+                prefix = f'pose.bones["{esc}"].'
+                rot_paths.add(prefix + "rotation_quaternion")
+                rot_paths.add(prefix + "rotation_euler")
+                rot_paths.add(prefix + "rotation_axis_angle")
+            for fc in self._iter_action_fcurves(arm_obj, action):
+                if fc.data_path not in rot_paths:
+                    continue
+                kps = fc.keyframe_points
+                removed_any = False
+                for idx in range(len(kps) - 1, -1, -1):
+                    x = kps[idx].co.x
+                    if (f_start - 1e-4) <= x <= (f_end + 1e-4):
+                        kps.remove(kps[idx], fast=True)
+                        removed_any = True
+                if removed_any:
+                    fc.update()
 
         # Temporarily disable playback handler during bake
         was_realtime = self.realtime_active
@@ -961,7 +1035,7 @@ class SimulationManager:
             self.mark_all_dirty()
             self.step_scene(scene, depsgraph, dt, f_start * dt, is_reset=True)
 
-            if use_loop and f_end > f_start:
+            if eff_loop and f_end > f_start:
                 # Seamless Loop Bake: run 1 full warm-up cycle first so velocity & cloth state match at f_start!
                 cycle_len = f_end - f_start
                 for frame in range(f_start, f_end):
@@ -970,11 +1044,11 @@ class SimulationManager:
                     self.step_scene(scene, depsgraph, dt, (frame - cycle_len) * dt, is_reset=False)
             else:
                 # Standard static warm-up pre-roll at f_start
-                for p in range(preroll):
-                    t = (f_start - preroll + p) * dt
+                for p in range(eff_preroll):
+                    t = (f_start - eff_preroll + p) * dt
                     self.step_scene(scene, depsgraph, dt, t, is_reset=False)
 
-            # Record simulated local quaternions across [f_start..f_end]
+            # Simulate every frame across [f_start..f_end] for full accuracy
             frames_list = list(range(f_start, f_end + 1))
             recorded: Dict[str, List[Quaternion]] = {pb.name: [] for pb in target_bones}
 
@@ -993,7 +1067,7 @@ class SimulationManager:
                     recorded[pb.name].append(q.normalized())
 
             # If Seamless Loop Bake is ON, cross-fade tail frames smoothly to match frame_start exactly
-            if use_loop and len(frames_list) > 4:
+            if eff_loop and len(frames_list) > 4:
                 blend_n = min(8, max(2, len(frames_list) // 5))
                 n_tot = len(frames_list)
                 for bname, quats in recorded.items():
@@ -1001,12 +1075,15 @@ class SimulationManager:
                     for k in range(blend_n):
                         idx = n_tot - blend_n + k
                         u = float(k + 1) / float(blend_n)
-                        # Smoothstep easing
                         w = u * u * (3.0 - 2.0 * u)
                         quats[idx] = quats[idx].slerp(q_start, w).normalized()
 
-            # Write clean keyframes
+            # Write clean keyframes at the requested frame step (always including f_end)
+            keyed_count = 0
             for f_idx, frame in enumerate(frames_list):
+                if ((frame - f_start) % step != 0) and (frame != f_end):
+                    continue
+                keyed_count += 1
                 for pb in target_bones:
                     q = recorded[pb.name][f_idx]
                     if pb.rotation_mode == 'QUATERNION':
@@ -1020,14 +1097,16 @@ class SimulationManager:
                         pb.rotation_euler = q.to_euler(pb.rotation_mode)
                         pb.keyframe_insert(data_path="rotation_euler", frame=frame)
 
-            # Mute baked layers so simulation doesn't double-apply over baked keyframes
-            baked_layers = {pb.yume_layer for pb in target_bones}
-            for layer in arm_obj.data.yume_layers:
-                if layer.name in baked_layers:
-                    layer.enabled = False
+            # Optionally mute baked layers so simulation doesn't double-apply over baked keyframes
+            if mute_layers and bone_set is None:
+                baked_layers = {pb.yume_layer for pb in target_bones}
+                for layer in arm_obj.data.yume_layers:
+                    if layer.name in baked_layers:
+                        layer.enabled = False
 
+            self.realtime_paused = False
             scene.frame_set(orig_frame)
-            return len(frames_list)
+            return keyed_count
         finally:
             self.realtime_active = was_realtime
 
@@ -1125,6 +1204,9 @@ def _on_frame_change_post(scene, depsgraph):
         or (frame - _MANAGER.last_frame) > 5
     )
     _MANAGER.last_frame = frame
+    if is_reset:
+        _MANAGER.realtime_paused = False
+        _MANAGER.realtime_elapsed = 0.0
     try:
         _MANAGER.step_scene(scene, depsgraph, dt, sim_time, is_reset=is_reset)
     except ReferenceError:

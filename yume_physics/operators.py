@@ -1,7 +1,7 @@
 import math
 import time
 import bpy
-from bpy.props import BoolProperty, EnumProperty, FloatProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 from mathutils import Vector
 
 from . import auto_detect, bridge, colliders, compat, presets, simulation
@@ -39,13 +39,13 @@ def _collect_subtree(root_pb):
 
 
 _LAYER_CATEGORY_ITEMS = [
-    ('Hair', "Hair", "Natural Hair preset", 'STRANDS', 0),
-    ('Skirt', "Skirt", "Natural Skirt preset with cloth links & collisions", 'MOD_CLOTH', 1),
-    ('Clothes', "Clothes", "Sleeves, ribbons, capes & coats", 'MOD_CLOTH', 2),
-    ('Chest', "Chest", "Subtle / Natural chest physics (zero gravity, no torso self-push)", 'META_BALL', 3),
-    ('Tail', "Tail", "Fluffy Tail preset", 'OUTLINER_OB_ARMATURE', 4),
-    ('Ears', "Ears", "Soft Ears preset (upright, zero gravity)", 'SOUND', 5),
-    ('Accessories', "Accessories", "Charms, pendants, bells & wings", 'GROUP_BONE', 6),
+    ('Hair', "Hair", "Natural hair physics preset", 'STRANDS', 0),
+    ('Skirt', "Skirt", "Skirt physics with cloth links and collisions", 'MOD_CLOTH', 1),
+    ('Clothes', "Clothes", "Sleeves, ribbons, capes, and coats", 'MOD_CLOTH', 2),
+    ('Chest', "Chest", "Subtle, natural chest physics", 'META_BALL', 3),
+    ('Tail', "Tail", "Fluffy tail physics preset", 'OUTLINER_OB_ARMATURE', 4),
+    ('Ears', "Ears", "Soft upright ears preset", 'SOUND', 5),
+    ('Accessories', "Accessories", "Charms, pendants, bells, and wings", 'GROUP_BONE', 6),
     ('CUSTOM', "Custom Name...", "Enter a custom layer name", 'GREASEPENCIL', 7),
 ]
 
@@ -63,11 +63,20 @@ _CATEGORY_DEFAULT_PRESETS = {
 class YUME_OT_apply_physics(bpy.types.Operator):
     bl_idname = "yume.apply_physics"
     bl_label = "Apply Physics"
-    bl_description = "Enable Yume Physics on selected pose bones"
+    bl_description = "Add physics to the selected bones"
     bl_options = {'REGISTER', 'UNDO'}
 
-    layer_category: EnumProperty(name="Category", items=_LAYER_CATEGORY_ITEMS, default='Hair')
-    layer_name: StringProperty(name="Custom Name", default="Main")
+    layer_category: EnumProperty(
+        name="Category",
+        items=_LAYER_CATEGORY_ITEMS,
+        default='Hair',
+        description="Pick a category (applies its default preset) or enter a custom name",
+    )
+    layer_name: StringProperty(
+        name="Custom Name",
+        default="Main",
+        description="Custom name for the physics layer",
+    )
 
     def invoke(self, context, event):
         arm = context.active_object
@@ -115,12 +124,25 @@ class YUME_OT_apply_physics(bpy.types.Operator):
 class YUME_OT_setup_chain(bpy.types.Operator):
     bl_idname = "yume.setup_chain"
     bl_label = "Setup Chain"
-    bl_description = "Apply Yume Physics to entire bone chain(s) starting from selected root bone(s)"
+    bl_description = "Add physics to whole bone chains starting from the selected root bones"
     bl_options = {'REGISTER', 'UNDO'}
 
-    layer_category: EnumProperty(name="Category", items=_LAYER_CATEGORY_ITEMS, default='Hair')
-    layer_name: StringProperty(name="Custom Name", default="Main")
-    include_branches: BoolProperty(name="Include Branches", default=True)
+    layer_category: EnumProperty(
+        name="Category",
+        items=_LAYER_CATEGORY_ITEMS,
+        default='Hair',
+        description="Pick a category (applies its default preset) or enter a custom name",
+    )
+    layer_name: StringProperty(
+        name="Custom Name",
+        default="Main",
+        description="Custom name for the physics layer",
+    )
+    include_branches: BoolProperty(
+        name="Include Branches",
+        default=True,
+        description="Include side branches along the chain",
+    )
 
     def invoke(self, context, event):
         arm = context.active_object
@@ -174,16 +196,16 @@ class YUME_OT_setup_chain(bpy.types.Operator):
 class YUME_OT_auto_detect_rig(bpy.types.Operator):
     bl_idname = "yume.auto_detect_rig"
     bl_label = "Auto-Detect Rig"
-    bl_description = "Automatically detect Hair, Tail, Clothes, Chest and Ear bones by name"
+    bl_description = "Automatically find hair, skirt, clothes, chest, tail, ear, and accessory bones"
     bl_options = {'REGISTER', 'UNDO'}
 
-    use_hair: BoolProperty(name="Hair", default=True)
-    use_skirt: BoolProperty(name="Skirt", default=True)
-    use_tail: BoolProperty(name="Tail", default=True)
-    use_clothes: BoolProperty(name="Clothes", default=True)
-    use_chest: BoolProperty(name="Chest", default=True)
-    use_ears: BoolProperty(name="Ears", default=True)
-    use_accessories: BoolProperty(name="Accessories", default=True)
+    use_hair: BoolProperty(name="Hair", default=True, description="Add physics to detected hair bones")
+    use_skirt: BoolProperty(name="Skirt", default=True, description="Add physics and cloth panels to detected skirt bones")
+    use_tail: BoolProperty(name="Tail", default=True, description="Add physics to detected tail bones")
+    use_clothes: BoolProperty(name="Clothes", default=True, description="Add physics to detected sleeves, ribbons, and capes")
+    use_chest: BoolProperty(name="Chest", default=True, description="Add physics to detected chest bones")
+    use_ears: BoolProperty(name="Ears", default=True, description="Add physics to detected ear bones")
+    use_accessories: BoolProperty(name="Accessories", default=True, description="Add physics to detected charms, bells, and accessories")
 
     def invoke(self, context, event):
         return context.window_manager.invoke_props_dialog(self, width=280)
@@ -250,7 +272,7 @@ class YUME_OT_auto_detect_rig(bpy.types.Operator):
 class YUME_OT_remove_selected(bpy.types.Operator):
     bl_idname = "yume.remove_selected"
     bl_label = "Remove Physics"
-    bl_description = "Remove Yume Physics from selected bones"
+    bl_description = "Remove physics from the selected bones"
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
@@ -267,15 +289,22 @@ class YUME_OT_remove_selected(bpy.types.Operator):
 
 class YUME_OT_remove_all(bpy.types.Operator):
     bl_idname = "yume.remove_all"
-    bl_label = "Remove All"
-    bl_description = "Remove Yume Physics from all bones in this armature"
+    bl_label = "Clear Rig"
+    bl_description = "Remove all physics layers and restore the character's original pose"
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
         arm = context.active_object
         if not arm or arm.type != 'ARMATURE':
             return {'CANCELLED'}
-        simulation.get_manager().restore_base_pose(arm)
+        mgr = simulation.get_manager()
+        mgr.restore_base_pose(arm)
+        st = mgr.states.get(arm.name)
+        if st is not None:
+            st.saved_base_rotations.clear()
+        if not mgr.realtime_active:
+            mgr.realtime_paused = False
+            mgr.realtime_elapsed = 0.0
         for pb in arm.pose.bones:
             pb.yume_enabled = False
         simulation.restore_conflicting_constraints(arm)
@@ -289,6 +318,7 @@ class YUME_OT_remove_all(bpy.types.Operator):
 class YUME_OT_layer_add(bpy.types.Operator):
     bl_idname = "yume.layer_add"
     bl_label = "Add Layer"
+    bl_description = "Add a new empty physics layer"
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
@@ -303,6 +333,7 @@ class YUME_OT_layer_add(bpy.types.Operator):
 class YUME_OT_layer_remove(bpy.types.Operator):
     bl_idname = "yume.layer_remove"
     bl_label = "Remove Layer"
+    bl_description = "Delete this layer and remove physics from its bones"
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
@@ -328,9 +359,16 @@ class YUME_OT_layer_remove(bpy.types.Operator):
 class YUME_OT_layer_select_bones(bpy.types.Operator):
     bl_idname = "yume.layer_select_bones"
     bl_label = "Select Layer Bones"
+    bl_description = "Select all bones in this layer"
     bl_options = {'REGISTER', 'UNDO'}
 
-    layer_name: StringProperty()
+    layer_name: StringProperty(description="Layer whose bones will be selected")
+
+    @classmethod
+    def description(cls, context, properties):
+        if getattr(properties, "layer_name", ""):
+            return f"Select all bones in '{properties.layer_name}'"
+        return cls.bl_description
 
     def execute(self, context):
         arm = context.active_object
@@ -344,7 +382,7 @@ class YUME_OT_layer_select_bones(bpy.types.Operator):
 class YUME_OT_collider_autogen(bpy.types.Operator):
     bl_idname = "yume.collider_autogen"
     bl_label = "Add Bone Collider"
-    bl_description = "Add fitted collider(s) on selected pose bones, or select the existing collider if already added"
+    bl_description = "Add colliders to the selected bones, or select an existing collider"
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
@@ -389,14 +427,18 @@ class YUME_OT_collider_autogen(bpy.types.Operator):
 class YUME_OT_collider_autodetect_body(bpy.types.Operator):
     bl_idname = "yume.collider_autodetect_body"
     bl_label = "Auto-Detect Body Colliders"
-    bl_description = "Automatically detect body deform bones (torso, legs, arms, head) for IK/FK rigs and enable collisions"
+    bl_description = "Automatically create body colliders (torso, legs, arms, head) for this character"
     bl_options = {'REGISTER', 'UNDO'}
 
-    use_torso: BoolProperty(name="Torso / Spine", default=True)
-    use_legs: BoolProperty(name="Legs (Thighs & Shins)", default=True)
-    use_arms: BoolProperty(name="Arms (Upper Arms & Forearms)", default=True)
-    use_head: BoolProperty(name="Head / Neck", default=True)
-    enable_on_layers: BoolProperty(name="Enable Collisions on All Layers", default=True)
+    use_torso: BoolProperty(name="Torso / Spine", default=True, description="Create colliders for the torso and spine")
+    use_legs: BoolProperty(name="Legs (Thighs & Shins)", default=True, description="Create colliders for the thighs and lower legs")
+    use_arms: BoolProperty(name="Arms (Upper Arms & Forearms)", default=True, description="Create colliders for the upper arms and forearms")
+    use_head: BoolProperty(name="Head / Neck", default=True, description="Create colliders for the head and neck")
+    enable_on_layers: BoolProperty(
+        name="Enable Collisions on All Layers",
+        default=True,
+        description="Turn on collisions for all existing physics layers",
+    )
 
     def invoke(self, context, event):
         return context.window_manager.invoke_props_dialog(self, width=280)
@@ -439,6 +481,7 @@ class YUME_OT_collider_autodetect_body(bpy.types.Operator):
 class YUME_OT_enable_all_layer_collisions(bpy.types.Operator):
     bl_idname = "yume.enable_all_layer_collisions"
     bl_label = "Enable Collisions on All Layers"
+    bl_description = "Turn on collisions for every layer"
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
@@ -454,6 +497,7 @@ class YUME_OT_enable_all_layer_collisions(bpy.types.Operator):
 class YUME_OT_collider_mirror(bpy.types.Operator):
     bl_idname = "yume.collider_mirror"
     bl_label = "Mirror Colliders (.L <-> .R)"
+    bl_description = "Mirror bone colliders between left (.L) and right (.R) sides"
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
@@ -469,6 +513,7 @@ class YUME_OT_collider_mirror(bpy.types.Operator):
 class YUME_OT_collider_remove(bpy.types.Operator):
     bl_idname = "yume.collider_remove"
     bl_label = "Remove Bone Collider"
+    bl_description = "Remove the selected bone collider"
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
@@ -486,7 +531,7 @@ class YUME_OT_collider_remove(bpy.types.Operator):
 class YUME_OT_collider_clear_all(bpy.types.Operator):
     bl_idname = "yume.collider_clear_all"
     bl_label = "Clear Bone Colliders"
-    bl_description = "Remove all bone colliders from this armature"
+    bl_description = "Remove all body colliders from this rig"
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
@@ -503,7 +548,7 @@ class YUME_OT_collider_clear_all(bpy.types.Operator):
 class YUME_OT_collider_pick_active(bpy.types.Operator):
     bl_idname = "yume.collider_pick_active"
     bl_label = "Pick Active Bone"
-    bl_description = "Select (or create) the collider for the currently active pose bone to edit its size/shape"
+    bl_description = "Select or create the collider for the active bone"
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
@@ -526,7 +571,7 @@ class YUME_OT_collider_pick_active(bpy.types.Operator):
 class YUME_OT_spawn_collision_box(bpy.types.Operator):
     bl_idname = "yume.spawn_collision_box"
     bl_label = "Spawn Collision Box"
-    bl_description = "Create a wireframe Collision Box object registered in Yume Scene Colliders (move/scale/parent freely)"
+    bl_description = "Create a wireframe box collider you can move, scale, or parent to any bone"
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
@@ -560,7 +605,7 @@ class YUME_OT_spawn_collision_box(bpy.types.Operator):
 class YUME_OT_scene_collider_add(bpy.types.Operator):
     bl_idname = "yume.scene_collider_add"
     bl_label = "Add Selected Mesh Collider"
-    bl_description = "Add selected Mesh object(s) as scene colliders (walls, props, furniture)"
+    bl_description = "Add the selected mesh objects as colliders (walls, props, furniture)"
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
@@ -585,6 +630,7 @@ class YUME_OT_scene_collider_add(bpy.types.Operator):
 class YUME_OT_scene_collider_remove(bpy.types.Operator):
     bl_idname = "yume.scene_collider_remove"
     bl_label = "Remove Scene Collider"
+    bl_description = "Remove the selected object from colliders (keeps the object in the scene)"
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
@@ -601,9 +647,16 @@ class YUME_OT_scene_collider_remove(bpy.types.Operator):
 class YUME_OT_apply_preset(bpy.types.Operator):
     bl_idname = "yume.apply_preset"
     bl_label = "Apply Preset"
+    bl_description = "Apply a preset to the active layer"
     bl_options = {'REGISTER', 'UNDO'}
 
-    preset_name: StringProperty()
+    preset_name: StringProperty(description="Preset to apply to the active layer")
+
+    @classmethod
+    def description(cls, context, properties):
+        if getattr(properties, "preset_name", ""):
+            return f"Apply the '{properties.preset_name}' preset to the active layer"
+        return cls.bl_description
 
     def execute(self, context):
         arm = context.active_object
@@ -619,9 +672,14 @@ class YUME_OT_apply_preset(bpy.types.Operator):
 class YUME_OT_save_preset(bpy.types.Operator):
     bl_idname = "yume.save_preset"
     bl_label = "Save Preset"
+    bl_description = "Save the active layer's settings as a custom preset"
     bl_options = {'REGISTER'}
 
-    preset_name: StringProperty(name="Preset Name", default="My Preset")
+    preset_name: StringProperty(
+        name="Preset Name",
+        default="My Preset",
+        description="Name for your custom preset",
+    )
 
     def invoke(self, context, event):
         return context.window_manager.invoke_props_dialog(self, width=260)
@@ -642,7 +700,7 @@ class YUME_OT_save_preset(bpy.types.Operator):
 class YUME_OT_reset(bpy.types.Operator):
     bl_idname = "yume.reset"
     bl_label = "Reset Simulation"
-    bl_description = "Reset physics bodies and restore base pose in one click"
+    bl_description = "Reset physics and return bones to their original pose"
 
     def execute(self, context):
         mgr = simulation.get_manager()
@@ -650,20 +708,36 @@ class YUME_OT_reset(bpy.types.Operator):
         for obj in context.scene.objects:
             if obj.type == 'ARMATURE':
                 mgr.reset_armature(context.scene, depsgraph, obj, restore_pose=True)
+                if not mgr.realtime_active:
+                    st = mgr.states.get(obj.name)
+                    if st is not None:
+                        st.saved_base_rotations.clear()
         mgr.last_frame = None
-        if context.screen:
-            for area in context.screen.areas:
-                if area.type == 'VIEW_3D':
-                    area.tag_redraw()
+        mgr.realtime_elapsed = 0.0
+        now = time.monotonic()
+        mgr.realtime_start_time = now
+        mgr.last_realtime_tick = now
+        if not mgr.realtime_active:
+            mgr.realtime_paused = False
+        _redraw_view3d(context)
         return {'FINISHED'}
 
 
 class YUME_OT_toggle_realtime(bpy.types.Operator):
     bl_idname = "yume.toggle_realtime"
     bl_label = "Toggle Real-time"
-    bl_description = "Start or stop live 60 Hz interactive Jolt Physics preview"
+    bl_description = "Start or pause live physics preview (pausing keeps the current pose)"
 
     _timer = None
+
+    @classmethod
+    def description(cls, context, properties):
+        mgr = simulation.get_manager()
+        if mgr.realtime_active:
+            return "Pause live physics and keep bones in their current pose"
+        if mgr.realtime_paused:
+            return "Resume live physics from the current paused pose"
+        return "Start live physics preview in the 3D Viewport"
 
     def modal(self, context, event):
         mgr = simulation.get_manager()
@@ -677,15 +751,14 @@ class YUME_OT_toggle_realtime(bpy.types.Operator):
             now = time.monotonic()
             dt = max(1e-4, min(0.05, now - mgr.last_realtime_tick))
             mgr.last_realtime_tick = now
-            sim_time = now - mgr.realtime_start_time
+            mgr.realtime_elapsed += dt
+            sim_time = mgr.realtime_elapsed
             depsgraph = context.evaluated_depsgraph_get()
             try:
                 mgr.step_scene(context.scene, depsgraph, dt, sim_time, is_reset=False)
             except ReferenceError:
                 mgr.mark_all_dirty()
-            for area in context.screen.areas:
-                if area.type == 'VIEW_3D':
-                    area.tag_redraw()
+            _redraw_view3d(context)
 
         return {'PASS_THROUGH'}
 
@@ -694,43 +767,65 @@ class YUME_OT_toggle_realtime(bpy.types.Operator):
         if self._timer is not None:
             wm.event_timer_remove(self._timer)
             self._timer = None
-        mgr = simulation.get_manager()
-        for obj in context.scene.objects:
-            if obj.type == 'ARMATURE':
-                mgr.restore_base_pose(obj)
+        _redraw_view3d(context)
 
     def execute(self, context):
         mgr = simulation.get_manager()
         if mgr.realtime_active:
             mgr.realtime_active = False
+            mgr.realtime_paused = True
+            _redraw_view3d(context)
             return {'FINISHED'}
 
         if not bridge.is_native_available():
             self.report({'ERROR'}, bridge.get_load_error())
             return {'CANCELLED'}
 
+        resuming = mgr.realtime_paused
         for obj in context.scene.objects:
             if obj.type == 'ARMATURE':
-                mgr.save_base_pose(obj)
+                mgr.save_base_pose(obj, overwrite=not resuming)
 
         mgr.realtime_active = True
-        mgr.realtime_start_time = time.monotonic()
-        mgr.last_realtime_tick = mgr.realtime_start_time
-        mgr.mark_all_dirty()
+        mgr.realtime_paused = False
+        now = time.monotonic()
+        mgr.realtime_start_time = now
+        mgr.last_realtime_tick = now
+        if not resuming:
+            mgr.realtime_elapsed = 0.0
+            mgr.mark_all_dirty()
 
         wm = context.window_manager
         self._timer = wm.event_timer_add(1.0 / 60.0, window=context.window)
         wm.modal_handler_add(self)
+        _redraw_view3d(context)
         return {'RUNNING_MODAL'}
 
 
 class YUME_OT_wind_set_angles(bpy.types.Operator):
     bl_idname = "yume.wind_set_angles"
     bl_label = "Set Wind Direction"
+    bl_description = "Set wind direction to a quick preset"
     bl_options = {'REGISTER', 'UNDO'}
 
-    yaw: FloatProperty(default=0.0)
-    pitch: FloatProperty(default=0.0)
+    yaw: FloatProperty(default=0.0, description="Horizontal wind angle in degrees")
+    pitch: FloatProperty(default=0.0, description="Vertical wind tilt in degrees")
+
+    @classmethod
+    def description(cls, context, properties):
+        yaw = round(getattr(properties, "yaw", 0.0))
+        pitch = round(getattr(properties, "pitch", 0.0))
+        if pitch == 0:
+            labels = {
+                0: "Blow wind toward +X (Right)",
+                180: "Blow wind toward -X (Left)",
+                -180: "Blow wind toward -X (Left)",
+                90: "Blow wind toward Front (+Y)",
+                -90: "Blow wind toward Back (-Y)",
+            }
+            if yaw in labels:
+                return labels[yaw]
+        return f"Point wind to Yaw {yaw}°, Pitch {pitch}°"
 
     def execute(self, context):
         s = context.scene.yume_settings
@@ -743,7 +838,7 @@ class YUME_OT_wind_set_angles(bpy.types.Operator):
 class YUME_OT_wind_from_view(bpy.types.Operator):
     bl_idname = "yume.wind_from_view"
     bl_label = "Wind From View"
-    bl_description = "Aim wind in the direction the 3D Viewport camera is looking"
+    bl_description = "Point wind in the direction the viewport camera is looking"
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
@@ -762,7 +857,7 @@ class YUME_OT_wind_from_view(bpy.types.Operator):
 class YUME_OT_spawn_wind_arrow(bpy.types.Operator):
     bl_idname = "yume.spawn_wind_arrow"
     bl_label = "Spawn Wind Arrow"
-    bl_description = "Create a rotatable Empty arrow in the 3D Viewport to aim wind with R"
+    bl_description = "Create an arrow object you can rotate to aim the wind"
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
@@ -790,7 +885,7 @@ class YUME_OT_spawn_wind_arrow(bpy.types.Operator):
 class YUME_OT_add_blender_wind(bpy.types.Operator):
     bl_idname = "yume.add_blender_wind"
     bl_label = "Add Blender Wind"
-    bl_description = "Create a native Blender Force Field (Wind) object that Yume Physics reacts to live"
+    bl_description = "Add a Blender Wind Force Field that Yume Physics reacts to"
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
@@ -823,8 +918,114 @@ class YUME_OT_add_blender_wind(bpy.types.Operator):
 class YUME_OT_bake(bpy.types.Operator):
     bl_idname = "yume.bake"
     bl_label = "Bake to Keyframes"
-    bl_description = "Safely bake active Yume Physics layers to keyframes without touching other constraints"
+    bl_description = "Bake physics into keyframes for a chosen frame range, step, and layer scope"
     bl_options = {'REGISTER', 'UNDO'}
+
+    use_custom_range: BoolProperty(
+        name="Custom Frame Range",
+        default=False,
+        description="Bake a custom start and end frame instead of the scene timeline range",
+    )
+    frame_start: IntProperty(
+        name="Start Frame",
+        default=1,
+        description="First frame to bake",
+    )
+    frame_end: IntProperty(
+        name="End Frame",
+        default=250,
+        description="Last frame to bake",
+    )
+    frame_step: IntProperty(
+        name="Frame Step",
+        default=1,
+        min=1,
+        max=10,
+        description="Insert a keyframe every N frames (1 = every frame, 2 = every 2nd frame)",
+    )
+    bake_target: EnumProperty(
+        name="Bake Scope",
+        description="Choose which bones or layers to bake into keyframes",
+        items=[
+            ('ALL_LAYERS', "All Active Layers", "Bake every enabled physics layer on this character"),
+            ('ACTIVE_LAYER', "Active Layer Only", "Bake only the currently selected layer in the Layers list"),
+            ('SELECTED_BONES', "Selected Bones Only", "Bake only the currently selected pose bones"),
+        ],
+        default='ALL_LAYERS',
+    )
+    bake_loop: BoolProperty(
+        name="Seamless Loop",
+        default=False,
+        description="Warm up one full cycle and smoothly blend end-to-start for looping animations",
+    )
+    preroll: IntProperty(
+        name="Pre-Roll Frames",
+        default=15,
+        min=0,
+        max=120,
+        description="Extra warm-up frames simulated before Start Frame so hair and cloth settle naturally",
+    )
+    overwrite_range: BoolProperty(
+        name="Overwrite Existing Keys",
+        default=True,
+        description="Clear old rotation keyframes inside the baked range before writing new ones",
+    )
+    mute_layers: BoolProperty(
+        name="Mute Baked Layers",
+        default=True,
+        description="Turn off live physics on baked layers so it doesn't stack on top of the keyframes",
+    )
+
+    def invoke(self, context, event):
+        arm = context.active_object
+        if not arm or arm.type != 'ARMATURE':
+            self.report({'WARNING'}, "Select an Armature first")
+            return {'CANCELLED'}
+        scene = context.scene
+        settings = scene.yume_settings
+        if scene.use_preview_range:
+            self.frame_start = int(scene.frame_preview_start)
+            self.frame_end = int(scene.frame_preview_end)
+        else:
+            self.frame_start = int(scene.frame_start)
+            self.frame_end = int(scene.frame_end)
+        self.use_custom_range = True
+        self.bake_loop = bool(settings.bake_loop)
+        self.preroll = int(settings.bake_preroll)
+        return context.window_manager.invoke_props_dialog(self, width=300)
+
+    def draw(self, context):
+        layout = self.layout
+        arm = context.active_object
+
+        # Frame Range
+        box_r = layout.box()
+        box_r.label(text="Frame Range", icon='TIME')
+        row = box_r.row(align=True)
+        row.prop(self, "frame_start", text="Start")
+        row.prop(self, "frame_end", text="End")
+        box_r.prop(self, "frame_step", text="Frame Step")
+
+        # Scope
+        box_s = layout.box()
+        box_s.label(text="What to Bake", icon='BONE_DATA')
+        box_s.prop(self, "bake_target", text="")
+        if self.bake_target == 'ACTIVE_LAYER' and arm and arm.type == 'ARMATURE' and len(arm.data.yume_layers) > 0:
+            idx = max(0, min(len(arm.data.yume_layers) - 1, arm.data.yume_layer_index))
+            box_s.label(text=f"Layer: {arm.data.yume_layers[idx].name}", icon='INFO')
+        elif self.bake_target == 'SELECTED_BONES':
+            sel_n = sum(1 for pb in _get_selected_pose_bones(context) if pb.yume_enabled)
+            box_s.label(text=f"Selected physics bones: {sel_n}", icon='INFO')
+
+        # Options
+        box_o = layout.box()
+        box_o.label(text="Options", icon='PREFERENCES')
+        box_o.prop(self, "bake_loop")
+        if not self.bake_loop:
+            box_o.prop(self, "preroll")
+        box_o.prop(self, "overwrite_range")
+        if self.bake_target != 'SELECTED_BONES':
+            box_o.prop(self, "mute_layers")
 
     def execute(self, context):
         arm = context.active_object
@@ -835,12 +1036,44 @@ class YUME_OT_bake(bpy.types.Operator):
             self.report({'ERROR'}, bridge.get_load_error())
             return {'CANCELLED'}
 
-        frames = simulation.get_manager().bake_armature(context, arm)
+        settings = context.scene.yume_settings
+        if self.use_custom_range:
+            settings.bake_loop = bool(self.bake_loop)
+            settings.bake_preroll = int(self.preroll)
+
+        layer_names = None
+        bone_names = None
+        if self.bake_target == 'ACTIVE_LAYER':
+            if len(arm.data.yume_layers) == 0:
+                self.report({'WARNING'}, "No physics layers found on this armature")
+                return {'CANCELLED'}
+            idx = max(0, min(len(arm.data.yume_layers) - 1, arm.data.yume_layer_index))
+            layer_names = [arm.data.yume_layers[idx].name]
+        elif self.bake_target == 'SELECTED_BONES':
+            bone_names = [pb.name for pb in _get_selected_pose_bones(context) if pb.yume_enabled]
+            if not bone_names:
+                self.report({'WARNING'}, "Select one or more pose bones with physics enabled")
+                return {'CANCELLED'}
+
+        frames = simulation.get_manager().bake_armature(
+            context,
+            arm,
+            layer_names=layer_names,
+            bone_names=bone_names,
+            frame_start=self.frame_start if self.use_custom_range else None,
+            frame_end=self.frame_end if self.use_custom_range else None,
+            frame_step=self.frame_step,
+            preroll=self.preroll if self.use_custom_range else None,
+            use_loop=self.bake_loop if self.use_custom_range else None,
+            overwrite_range=self.overwrite_range,
+            mute_layers=self.mute_layers,
+        )
         if frames == 0:
-            self.report({'WARNING'}, "No active physics layers to bake")
+            self.report({'WARNING'}, "No active physics bones to bake")
             return {'CANCELLED'}
 
-        self.report({'INFO'}, f"Baked {frames} frames cleanly (baked layers muted)")
+        _redraw_view3d(context)
+        self.report({'INFO'}, f"Baked {frames} keyframe(s) cleanly")
         return {'FINISHED'}
 
 

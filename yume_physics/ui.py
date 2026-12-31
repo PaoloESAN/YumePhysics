@@ -71,9 +71,11 @@ class VIEW3D_PT_yume_main(bpy.types.Panel):
         box = layout.box()
         row = box.row(align=True)
         running = mgr.realtime_active
+        paused = mgr.realtime_paused
+        rt_label = "Pause Real-time" if running else ("Resume Real-time" if paused else "Start Real-time")
         row.operator(
             "yume.toggle_realtime",
-            text="Stop Real-time" if running else "Start Real-time",
+            text=rt_label,
             icon='PAUSE' if running else 'PLAY',
             depress=running,
         )
@@ -112,11 +114,7 @@ class VIEW3D_PT_yume_main(bpy.types.Panel):
 
         # --- Bake ---
         bake_box = layout.box()
-        split_bake = bake_box.split(factor=0.70, align=True)
-        split_bake.operator("yume.bake", text="Bake to Keyframes", icon='ACTION_TWEAK')
-        split_bake.prop(settings, "bake_loop", text="Loop", toggle=True, icon='LOOP_FORWARDS')
-        if settings.show_advanced:
-            bake_box.prop(settings, "bake_preroll")
+        bake_box.operator("yume.bake", text="Bake to Keyframes...", icon='ACTION_TWEAK')
 
 
 def _draw_collapsible(layout, panel_id: str, settings, prop_name: str, title: str, icon: str, default_closed: bool = True):
@@ -346,7 +344,7 @@ class VIEW3D_PT_yume_colliders(bpy.types.Panel):
         adv = settings.show_advanced
         obj = context.active_object
 
-        # Rig Bone Colliders
+        # Rig Bone Colliders (collapsible, expanded by default)
         if obj and obj.type == 'ARMATURE':
             arm_data = obj.data
             if len(arm_data.yume_colliders) > 0 and len(arm_data.yume_layers) > 0:
@@ -355,39 +353,45 @@ class VIEW3D_PT_yume_colliders(bpy.types.Panel):
                     warn.label(text="Collisions are OFF on all layers", icon='INFO')
                     warn.operator("yume.enable_all_layer_collisions", icon='CHECKMARK')
 
-            bbox = layout.box()
-            bbox.label(text="Rig Bone Colliders", icon='BONE_DATA')
-            row_col = bbox.row(align=True)
-            row_col.operator("yume.collider_autogen", text="Add", icon='ADD')
-            row_col.operator("yume.collider_remove", text="Remove", icon='REMOVE')
-            row_col.operator("yume.collider_clear_all", text="", icon='TRASH')
+            bc_count = len(arm_data.yume_colliders)
+            bc_title = f"Rig Bone Colliders ({bc_count})" if bc_count > 0 else "Rig Bone Colliders"
+            b_body = _draw_collapsible(
+                layout, "yume_rig_bone_colliders", settings, "ui_show_rig_cols",
+                bc_title, 'BONE_DATA', default_closed=False,
+            )
+            if b_body is not None:
+                bbox = b_body.box()
+                row_col = bbox.row(align=True)
+                row_col.operator("yume.collider_autogen", text="Add", icon='ADD')
+                row_col.operator("yume.collider_remove", text="Remove", icon='REMOVE')
+                row_col.operator("yume.collider_clear_all", text="", icon='TRASH')
 
-            list_rows = 3 if len(arm_data.yume_colliders) > 0 else 2
-            bbox.template_list("YUME_UL_bone_colliders", "", arm_data, "yume_colliders", arm_data, "yume_collider_index", rows=list_rows)
+                list_rows = 3 if bc_count > 0 else 2
+                bbox.template_list("YUME_UL_bone_colliders", "", arm_data, "yume_colliders", arm_data, "yume_collider_index", rows=list_rows)
 
-            # Collapsible Collider Settings (collapsed by default to keep panel clean)
-            if len(arm_data.yume_colliders) > 0:
-                cidx = max(0, min(len(arm_data.yume_colliders) - 1, arm_data.yume_collider_index))
-                c = arm_data.yume_colliders[cidx]
-                c_body = _draw_collapsible(
-                    bbox, "yume_collider_settings", settings, "ui_show_col_settings",
-                    "Collider Settings", 'PREFERENCES', default_closed=True,
-                )
-                if c_body is not None:
-                    col = c_body.column(align=True)
-                    col.prop(c, "shape_type")
-                    if c.shape_type == 'BOX':
-                        col.prop(c, "box_extents")
-                    else:
-                        col.prop(c, "radius")
-                        if c.shape_type == 'CAPSULE':
-                            col.prop(c, "length")
-                    col.prop(c, "offset")
-                    if adv:
-                        col.prop(c, "rotation_offset")
-                        col.prop(c, "friction", slider=True)
-                        col.prop(c, "restitution", slider=True)
-                        col.prop(c, "collision_group")
+                # Collapsible Collider Settings (collapsed by default to keep panel clean)
+                if bc_count > 0:
+                    cidx = max(0, min(bc_count - 1, arm_data.yume_collider_index))
+                    c = arm_data.yume_colliders[cidx]
+                    c_body = _draw_collapsible(
+                        bbox, "yume_collider_settings", settings, "ui_show_col_settings",
+                        "Collider Settings", 'PREFERENCES', default_closed=True,
+                    )
+                    if c_body is not None:
+                        col = c_body.column(align=True)
+                        col.prop(c, "shape_type")
+                        if c.shape_type == 'BOX':
+                            col.prop(c, "box_extents")
+                        else:
+                            col.prop(c, "radius")
+                            if c.shape_type == 'CAPSULE':
+                                col.prop(c, "length")
+                        col.prop(c, "offset")
+                        if adv:
+                            col.prop(c, "rotation_offset")
+                            col.prop(c, "friction", slider=True)
+                            col.prop(c, "restitution", slider=True)
+                            col.prop(c, "collision_group")
 
         # Scene Object Colliders (expanded by default)
         sc_count = len(settings.scene_colliders)
