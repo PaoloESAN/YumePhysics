@@ -236,8 +236,7 @@ inline void record_particle_hit(XPBDParticle& p, const JPH::Vec3& push, const JP
 }
 
 // Enforce |pt.pos - head_pos| == length while keeping pt on/outside a colliding convex surface.
-// When pt was pushed toward head_pos along collider normal n (dist < length and (pt-head).dot(n) < 0),
-// sliding tangentially on the supporting plane satisfies BOTH exact bone length AND zero clipping!
+// Uses minimum-displacement supporting-plane slide WITHOUT ever reversing the existing tangent!
 inline void project_bone_length_tangent(
     const JPH::Vec3& head_pos,
     XPBDParticle& pt,
@@ -251,50 +250,25 @@ inline void project_bone_length_tangent(
     if (pt.collided_this_step && pt.hit_normal.LengthSq() > 1e-8f) {
         JPH::Vec3 n = pt.hit_normal.Normalized();
         float dn = d.Dot(n);
-        // Stay clear of |dn| ~= length singularity so tangent slide never whips sideways
-        if (dist < length && dn < -0.02f * length && (-dn) < length * 0.88f) {
+        // Only slide tangentially when radial elongation would push back into the collider
+        // and stay away from the |dn| ~= length singularity
+        if (dist < length && dn < -0.02f * length && (-dn) < length * 0.85f) {
             JPH::Vec3 tang = d - n * dn;
             float tlen = tang.Length();
-            bool valid_tang = false;
+            if (tlen > 1e-4f) {
+                tang /= tlen;
+                float req_t = std::sqrt(std::max(0.0f, length * length - dn * dn));
+                pt.pos = head_pos + n * dn + tang * req_t;
+                return;
+            }
             if (pt.has_outward && pt.outward_world.LengthSq() > 1e-6f) {
                 JPH::Vec3 out_t = pt.outward_world - n * pt.outward_world.Dot(n);
                 float olen = out_t.Length();
                 if (olen > 1e-4f) {
-                    out_t /= olen;
-                    if (tlen < length * 0.15f) {
-                        tang = out_t;
-                    } else {
-                        tang /= tlen;
-                        // Never slide a skirt bone backward into the pelvis against its outward tangent!
-                        float align = tang.Dot(out_t);
-                        if (align < 0.0f) {
-                            tang = (tang - out_t * align + out_t * 0.25f).Normalized();
-                        }
-                    }
-                    valid_tang = true;
+                    float req_t = std::sqrt(std::max(0.0f, length * length - dn * dn));
+                    pt.pos = head_pos + n * dn + (out_t / olen) * req_t;
+                    return;
                 }
-            }
-            if (!valid_tang && tlen > 1e-4f) {
-                tang /= tlen;
-                valid_tang = true;
-            }
-            if (valid_tang) {
-                float req_t = std::sqrt(std::max(0.0f, length * length - dn * dn));
-                JPH::Vec3 target = head_pos + n * dn + tang * req_t;
-                JPH::Vec3 delta = target - pt.pos;
-                float dlen = delta.Length();
-                if (dlen > 0.045f) {
-                    // Blend smoothly toward tangent solution, then re-enforce exact bone length
-                    JPH::Vec3 blended = pt.pos + delta * (0.045f / dlen);
-                    JPH::Vec3 bd = blended - head_pos;
-                    float blen = bd.Length();
-                    if (blen > 1e-6f) {
-                        pt.pos = head_pos + (bd / blen) * length;
-                        return;
-                    }
-                }
-                pt.pos = target;
-                return;
             }
         }
     }
@@ -1274,10 +1248,12 @@ void YumeWorldImpl::step(
             }
         }
 
-        // 5. Update velocities from XPBD displacement with inelastic normal velocity filtering
+        // 5. Energy-conserving velocity update from XPBD displacement:
+        //    Preserves real momentum & collider ride-along while preventing constraint/collision
+        //    position projections from injecting artificial kinetic energy (substep-independent!).
         const float inv_sub_dt = 1.0f / sub_dt;
         constexpr float kMaxSpeed = 4.8f;
-        constexpr float kMaxContactTangSpeed = 2.2f;
+        constexpr float kMaxContactTangSpeed = 2.0f;
         for (auto& p : mParticles) {
             if (p.inv_mass <= 0.0f) continue;
             if (!is_finite_vec3(p.pos)) {
@@ -1285,29 +1261,38 @@ void YumeWorldImpl::step(
                 p.vel = JPH::Vec3::sZero();
                 continue;
             }
+            JPH::Vec3 v_pred = p.vel;
             JPH::Vec3 v = (p.pos - p.prev_pos) * inv_sub_dt;
             if (p.collided_this_step && p.hit_count > 0 && p.hit_normal.LengthSq() > 1e-8f) {
                 JPH::Vec3 n = p.hit_normal.Normalized();
                 JPH::Vec3 c_vel = p.hit_vel_accum / static_cast<float>(p.hit_count);
                 JPH::Vec3 v_rel = v - c_vel;
-                float vn = v_rel.Dot(n);
-                // Kill phantom outward launch energy AND inward bounce while preserving collider ride-along
-                if (vn > 0.0f) {
-                    v_rel -= n * (vn * 0.98f);
-                } else {
-                    v_rel -= n * vn;
+                // Kill all normal launch/rebound velocity relative to collider
+                v_rel -= n * v_rel.Dot(n);
+                // Smooth tangential friction
+                v_rel *= (1.0f - clampf(p.friction * 0.78f, 0.0f, 0.96f));
+                // Energy conservation: passive collision projection never amplifies speed above pre-impact
+                float pred_rel_spd = (v_pred - c_vel).Length();
+                float max_rel_spd = std::min(kMaxContactTangSpeed, pred_rel_spd + 0.12f);
+                float rel_spd = v_rel.Length();
+                if (rel_spd > max_rel_spd && rel_spd > 1e-6f) {
+                    v_rel *= (max_rel_spd / rel_spd);
                 }
-                // Apply smooth Coulomb-like tangential friction & cap slip speed on contact
-                JPH::Vec3 vt = v_rel - n * v_rel.Dot(n);
-                vt *= (1.0f - clampf(p.friction * 0.75f, 0.0f, 0.95f));
-                float vt_len = vt.Length();
-                if (vt_len > kMaxContactTangSpeed) {
-                    vt *= (kMaxContactTangSpeed / vt_len);
-                }
-                v_rel = n * v_rel.Dot(n) + vt;
                 v = c_vel + v_rel;
-            } else if (p.collided_this_step) {
-                v *= (1.0f - p.friction * 0.70f);
+            } else {
+                // Non-colliding constraint projection (bone length / lateral cloth links):
+                // prevent small sub_dt projection deltas from launching short skirt bones!
+                JPH::Vec3 v_rel = v - p.goal_vel;
+                float pred_rel_spd = (v_pred - p.goal_vel).Length();
+                float max_rel_spd = std::min(kMaxSpeed, pred_rel_spd + 0.45f);
+                float rel_spd = v_rel.Length();
+                if (rel_spd > max_rel_spd && rel_spd > 1e-6f) {
+                    v_rel *= (max_rel_spd / rel_spd);
+                }
+                v = p.goal_vel + v_rel;
+                if (p.collided_this_step) {
+                    v *= (1.0f - p.friction * 0.70f);
+                }
             }
             float spd_sq = v.LengthSq();
             if (spd_sq > kMaxSpeed * kMaxSpeed) {
