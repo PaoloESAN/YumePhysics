@@ -93,6 +93,12 @@ struct RuntimeBone {
     JPH::Quat rest_local_rot = JPH::Quat::sIdentity();
     // Cumulative rest rotation relative to kinematic root parent (for cohesive hair pose-back)
     JPH::Quat rest_from_root_rot = JPH::Quat::sIdentity();
+    // Live animated local target relative to parent (interpolated across substeps)
+    JPH::Vec3 prev_target_local_pos = JPH::Vec3::sZero();
+    JPH::Quat prev_target_local_rot = JPH::Quat::sIdentity();
+    JPH::Vec3 cur_target_local_pos = JPH::Vec3::sZero();
+    JPH::Quat cur_target_local_rot = JPH::Quat::sIdentity();
+    JPH::Quat cur_from_root_rot = JPH::Quat::sIdentity();
 
     // Cached previous kinematic parent transform for smooth substep interpolation
     JPH::Vec3 prev_parent_pos = JPH::Vec3::sZero();
@@ -170,6 +176,7 @@ public:
     void step(
         float dt, float sim_time, int32_t substeps,
         const YumeTransform* kinematic_parents,
+        const YumeTransform* target_local_poses,
         const YumeTransform* collider_transforms,
         YumeTransform* out_bone_transforms);
 

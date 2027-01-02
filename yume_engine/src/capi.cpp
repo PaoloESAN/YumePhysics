@@ -121,10 +121,11 @@ YUME_API void yume_world_step(
     float sim_time,
     int32_t substeps,
     const YumeTransform* kinematic_parents,
+    const YumeTransform* target_local_poses,
     const YumeTransform* collider_transforms,
     YumeTransform* out_bone_transforms) {
     if (world) {
-        world->impl.step(dt, sim_time, substeps, kinematic_parents, collider_transforms, out_bone_transforms);
+        world->impl.step(dt, sim_time, substeps, kinematic_parents, target_local_poses, collider_transforms, out_bone_transforms);
     }
 }
 

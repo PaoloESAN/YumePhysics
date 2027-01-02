@@ -128,19 +128,35 @@ class YUME_LayerItem(bpy.types.PropertyGroup):
     )
 
     # --- Physics (Simple) ---
+    motion_mode: EnumProperty(
+        name="Motion",
+        description="Choose whether physics drives bone rotation, location, or both",
+        items=[
+            ('ROTATION', "Rotation", "Swing bones by rotation (best for hair, skirts, tails, clothes)"),
+            ('LOCATION', "Location", "Move bone position without changing rotation (unconnected bones)"),
+            ('BOTH', "Both", "Simulate both bone position and rotation together (unconnected bones)"),
+        ],
+        default='ROTATION',
+        update=_mark_dirty,
+    )
+    use_animation: BoolProperty(
+        name="Follow Animation", default=True,
+        description="Layer physics on top of keyframed bone animations instead of overwriting them",
+        update=_mark_dirty,
+    )
     stiffness: FloatProperty(
         name="Stiffness", default=0.20, min=0.0, max=1.0,
-        description="How strongly bones spring back to their pose (0 = loose, 1 = stiff)",
+        description="How strongly bones spring back to their pose (0 = free, 1 = stiff)",
         update=_mark_dirty,
     )
     damping: FloatProperty(
         name="Damping", default=0.40, min=0.0, max=1.0,
-        description="How quickly motion settles down (higher = less bounce)",
+        description="How quickly motion slows down (0 = keeps oscillating with Air Drag 0, 1 = heavy damping)",
         update=_mark_dirty,
     )
     gravity_scale: FloatProperty(
-        name="Gravity", default=0.45, min=0.0, max=3.0,
-        description="How strongly gravity pulls on this layer (0 = weightless, 1 = normal)",
+        name="Gravity", default=0.45, min=-16.0, max=16.0, soft_min=-4.0, soft_max=4.0,
+        description="How strongly gravity pulls on this layer (0 = weightless, negative = floats upward, -16 to 16)",
         update=_mark_dirty,
     )
 
@@ -152,7 +168,7 @@ class YUME_LayerItem(bpy.types.PropertyGroup):
     )
     air_drag: FloatProperty(
         name="Air Drag", default=0.14, min=0.0, max=5.0,
-        description="Air resistance that slows down fast whipping or snapping",
+        description="Air resistance that slows down fast whipping or snapping (set to 0 with Damping 0 for perpetual motion)",
         update=_mark_dirty,
     )
     chain_falloff: FloatProperty(
@@ -168,6 +184,11 @@ class YUME_LayerItem(bpy.types.PropertyGroup):
     twist_limit: FloatProperty(
         name="Twist Limit", default=30.0, min=0.0, max=175.0, subtype='ANGLE', unit='NONE',
         description="Maximum twist angle in degrees",
+        update=_mark_dirty,
+    )
+    translation_limit: FloatProperty(
+        name="Location Limit", default=0.15, min=0.0, max=2.0,
+        description="Maximum distance a bone can move from its rest or animated position (0 = unlimited)",
         update=_mark_dirty,
     )
 
@@ -792,10 +813,14 @@ def register():
         description="Custom collision thickness for this bone (0 = use layer setting)",
         update=_mark_dirty,
     )
+    bpy.types.PoseBone.yume_influence = FloatProperty(
+        name="Bone Influence", default=1.0, min=0.0, max=1.0,
+        description="Physics strength for this bone — supports keyframes and drivers",
+    )
 
 
 def unregister():
-    for attr in ("yume_radius_override", "yume_layer", "yume_enabled"):
+    for attr in ("yume_influence", "yume_radius_override", "yume_layer", "yume_enabled"):
         if hasattr(bpy.types.PoseBone, attr):
             delattr(bpy.types.PoseBone, attr)
 

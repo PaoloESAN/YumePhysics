@@ -302,6 +302,7 @@ class YUME_OT_remove_all(bpy.types.Operator):
         st = mgr.states.get(arm.name)
         if st is not None:
             st.saved_base_rotations.clear()
+            st.saved_base_locations.clear()
         if not mgr.realtime_active:
             mgr.realtime_paused = False
             mgr.realtime_elapsed = 0.0
@@ -712,6 +713,7 @@ class YUME_OT_reset(bpy.types.Operator):
                     st = mgr.states.get(obj.name)
                     if st is not None:
                         st.saved_base_rotations.clear()
+                        st.saved_base_locations.clear()
         mgr.last_frame = None
         mgr.realtime_elapsed = 0.0
         now = time.monotonic()

@@ -191,7 +191,7 @@ int main() {
         // Push thigh capsule outward along +X directly into the front skirt panels
         float push_x = 0.05f + 0.25f * std::min(1.0f, f / 40.0f);
         col_tf.pos[0] = push_x;
-        yume_world_step(world, dt, f * dt, 2, kparents.data(), &col_tf, out.data());
+        yume_world_step(world, dt, f * dt, 2, kparents.data(), nullptr, &col_tf, out.data());
 
         for (int i = 0; i < N; ++i) {
             for (int k = 0; k < 3; ++k) assert_true(std::isfinite(out[i].pos[k]), "NaN in pos");
@@ -212,6 +212,68 @@ int main() {
     assert_true(flow_moved, "Flow-only bone did not sway");
 
     std::printf("PASS: %d steps XPBD+Jolt simulated (avg %.4f ms/step)\n", steps, ms_per_step);
+
+    // Extra ABI v5 tests: Location physics + Negative gravity + Zero-damping perpetual oscillation + Animated local target
+    {
+        YumeWorld* w2 = yume_world_create();
+        yume_world_set_gravity(w2, 0.0f, 0.0f, -9.81f);
+
+        YumeBoneDesc b[3];
+        YumeTransform r[3], kp[3], tl[3], o[3];
+
+        // Bone 0: Location-only with negative gravity (-5.0) -> must float UPWARD cleanly without rotating!
+        b[0] = make_default_bone(0, -1, 0);
+        b[0].motion_mode = YUME_MOTION_LOCATION;
+        b[0].gravity_scale = -5.0f;
+        b[0].stiffness = 0.20f;
+        b[0].damping = 0.40f;
+        b[0].translation_limit = 0.25f;
+        r[0] = make_transform(0.0f, 0.0f, 1.0f);
+        kp[0] = make_transform(0.0f, 0.0f, 1.0f);
+        tl[0] = make_transform(0.0f, 0.0f, 0.0f);
+
+        // Bone 1: Zero damping & zero air_drag -> perpetual motion (oscillates cleanly after 240 steps!)
+        b[1] = make_default_bone(1, -1, 0);
+        b[1].motion_mode = YUME_MOTION_LOCATION;
+        b[1].gravity_scale = 0.0f;
+        b[1].stiffness = 0.25f;
+        b[1].damping = 0.0f;
+        b[1].air_drag = 0.0f;
+        b[1].translation_limit = 0.0f;
+        r[1] = make_transform(1.0f, 0.0f, 1.0f);
+        kp[1] = make_transform(1.0f, 0.0f, 1.0f);
+        tl[1] = make_transform(0.0f, 0.0f, 0.0f);
+
+        // Bone 2: Animated local target (45 deg rotation around X) -> must follow target!
+        b[2] = make_default_bone(2, -1, 0);
+        b[2].motion_mode = YUME_MOTION_ROTATION;
+        b[2].gravity_scale = 0.0f;
+        b[2].stiffness = 0.50f;
+        b[2].damping = 0.60f;
+        r[2] = make_transform(2.0f, 0.0f, 1.0f);
+        kp[2] = make_transform(2.0f, 0.0f, 1.0f);
+        tl[2] = make_transform(0.0f, 0.0f, 0.0f, std::sin(0.3927f), 0.0f, 0.0f, std::cos(0.3927f));
+
+        assert_true(yume_world_rebuild_rig(w2, b, 3, r, kp, nullptr, 0, nullptr) == 0, "w2 rebuild failed");
+        // Displace Bone 1 initially by +0.10m so it starts oscillating
+        YumeTransform init_b[3] = { r[0], make_transform(1.0f, 0.0f, 1.10f), r[2] };
+        yume_world_reset(w2, init_b, kp, nullptr);
+
+        float max_amp_late = 0.0f;
+        for (int f = 0; f < 240; ++f) {
+            yume_world_step(w2, dt, f * dt, 2, kp, tl, nullptr, o);
+            if (f >= 180) {
+                float dz = std::fabs(o[1].pos[2] - 1.0f);
+                if (dz > max_amp_late) max_amp_late = dz;
+            }
+        }
+        assert_true(o[0].pos[2] > 1.05f && o[0].pos[2] <= 1.251f, "Location + negative gravity / limit failed");
+        assert_true(std::fabs(o[0].rot[0]) < 1e-4f && std::fabs(o[0].rot[3] - 1.0f) < 1e-4f, "Location-only bone rotated!");
+        assert_true(max_amp_late > 0.07f && max_amp_late < 0.14f, "Zero-damping bone did not sustain perpetual oscillation");
+        assert_true(std::fabs(o[2].rot[0] - std::sin(0.3927f)) < 0.05f, "Animated local target not tracked");
+        std::printf("PASS: ABI v5 Location/NegGravity/ZeroDamp(amp=%.3f)/AnimTarget verified\n", max_amp_late);
+        yume_world_destroy(w2);
+    }
 
     yume_world_destroy(world);
     return 0;

@@ -262,6 +262,7 @@ _ALIASES = {
 
 _PRESET_KEYS = (
     "use_physics", "use_flow", "use_collisions",
+    "motion_mode", "use_animation", "translation_limit",
     "bone_shape", "panel_width", "panel_thickness",
     "use_cloth_links", "cloth_link_stiffness", "cloth_link_max_dist",
     "stiffness", "damping", "gravity_scale",

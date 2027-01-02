@@ -18,15 +18,24 @@ class ArmatureSimState:
     dirty: bool = True
     bone_names: List[str] = field(default_factory=list)
     bone_parent_ids: List[int] = field(default_factory=list)
+    bone_motion_modes: List[int] = field(default_factory=list)
+    bone_use_anim: List[bool] = field(default_factory=list)
+    bone_rest_local_pos: List[Vector] = field(default_factory=list)
+    bone_rest_local_rot: List[Quaternion] = field(default_factory=list)
     collider_indices: List[int] = field(default_factory=list)
     kinematic_scene_handles: List[Tuple[int, str]] = field(default_factory=list)
     scene_collider_sig: Tuple = ()
     # Cached ctypes buffers to avoid per-frame allocations
     kparent_buf: object = None
+    target_local_buf: object = None
     collider_buf: object = None
     out_buf: object = None
-    # Saved base local rotations for clean reset in Real-time mode
+    # Saved base local rotations & locations for clean reset in Real-time mode
     saved_base_rotations: Dict[str, Tuple[str, Tuple[float, ...]]] = field(default_factory=dict)
+    saved_base_locations: Dict[str, Tuple[float, float, float]] = field(default_factory=dict)
+    # Cached per-bone animation FCurves for non-destructive Follow Animation
+    anim_cache_key: Optional[Tuple] = None
+    anim_fcurves: Dict[str, Dict[str, Dict[int, object]]] = field(default_factory=dict)
     # World-inertia virtual frame tracking & teleport guard
     last_arm_pos: Optional[Vector] = None
     sim_origin_offset: Vector = field(default_factory=lambda: Vector((0.0, 0.0, 0.0)))
@@ -350,6 +359,11 @@ class SimulationManager:
 
         st.bone_names = []
         st.bone_parent_ids = []
+        st.bone_motion_modes = []
+        st.bone_use_anim = []
+        st.bone_rest_local_pos = []
+        st.bone_rest_local_rot = []
+        st.anim_cache_key = None
 
         # Precompute rest world poses and outward vectors for cloth/skirt rings
         rest_world_poses: List[Tuple[Vector, Quaternion]] = []
@@ -502,8 +516,31 @@ class SimulationManager:
             desc.wind_phase = math.radians(float(layer.wind_phase))
 
             desc.bone_shape_type = 1 if layer.bone_shape == 'PANEL_BOX' else 0
+            mm_str = getattr(layer, "motion_mode", 'ROTATION')
+            if mm_str == 'LOCATION':
+                mm_id = bridge.YUME_MOTION_LOCATION
+            elif mm_str == 'BOTH':
+                mm_id = bridge.YUME_MOTION_BOTH
+            else:
+                mm_id = bridge.YUME_MOTION_ROTATION
+            # Connected bones cannot translate independently — fall back cleanly to Rotation
+            if pb.bone.use_connect and mm_id != bridge.YUME_MOTION_ROTATION:
+                mm_id = bridge.YUME_MOTION_ROTATION
+            desc.motion_mode = mm_id
+            desc.translation_limit = float(getattr(layer, "translation_limit", 0.15))
             desc.panel_width = float(layer.panel_width)
             desc.panel_thickness = float(layer.panel_thickness)
+
+            st.bone_motion_modes.append(mm_id)
+            st.bone_use_anim.append(bool(getattr(layer, "use_animation", True)))
+            # Precompute exact rest transform relative to parent in world units (matches C++ rest_local_pos/rot)
+            if p_idx >= 0:
+                ref_p_pos, ref_p_rot = rest_world_poses[p_idx]
+            else:
+                ref_p_pos, ref_p_rot = p_pos, p_rot
+            inv_pr = ref_p_rot.inverted()
+            st.bone_rest_local_pos.append(inv_pr @ (b_pos - ref_p_pos))
+            st.bone_rest_local_rot.append((inv_pr @ b_rot).normalized())
 
             root_pb = ordered[root_indices[i]][0]
             kparent_name = root_pb.parent.name if root_pb.parent else "__ROOT__"
@@ -653,6 +690,7 @@ class SimulationManager:
             lib.yume_world_set_lateral_links(st.world_ptr, None, 0)
 
         st.kparent_buf = (bridge.YumeTransform * bone_count)()
+        st.target_local_buf = (bridge.YumeTransform * bone_count)()
         st.collider_buf = (bridge.YumeTransform * max(1, col_count))()
         st.out_buf = (bridge.YumeTransform * bone_count)()
         st.dirty = False
@@ -665,27 +703,30 @@ class SimulationManager:
         st = self._get_or_create_state(arm_obj)
         if overwrite:
             st.saved_base_rotations.clear()
+            st.saved_base_locations.clear()
         for pb in arm_obj.pose.bones:
             if not pb.yume_enabled:
                 continue
-            if not overwrite and pb.name in st.saved_base_rotations:
-                continue
-            mode = pb.rotation_mode
-            if mode == 'QUATERNION':
-                st.saved_base_rotations[pb.name] = (mode, tuple(pb.rotation_quaternion))
-            elif mode == 'AXIS_ANGLE':
-                st.saved_base_rotations[pb.name] = (mode, tuple(pb.rotation_axis_angle))
-            else:
-                st.saved_base_rotations[pb.name] = (mode, tuple(pb.rotation_euler))
+            if overwrite or pb.name not in st.saved_base_rotations:
+                mode = pb.rotation_mode
+                if mode == 'QUATERNION':
+                    st.saved_base_rotations[pb.name] = (mode, tuple(pb.rotation_quaternion))
+                elif mode == 'AXIS_ANGLE':
+                    st.saved_base_rotations[pb.name] = (mode, tuple(pb.rotation_axis_angle))
+                else:
+                    st.saved_base_rotations[pb.name] = (mode, tuple(pb.rotation_euler))
+            if overwrite or pb.name not in st.saved_base_locations:
+                st.saved_base_locations[pb.name] = tuple(pb.location)
 
     def restore_base_pose(self, arm_obj, fallback_identity: bool = True) -> None:
         st = self.states.get(arm_obj.name)
-        saved = st.saved_base_rotations if st else {}
+        saved_rot = st.saved_base_rotations if st else {}
+        saved_loc = st.saved_base_locations if st else {}
         for pb in arm_obj.pose.bones:
-            if not pb.yume_enabled and pb.name not in saved:
+            if not pb.yume_enabled and pb.name not in saved_rot and pb.name not in saved_loc:
                 continue
-            if pb.name in saved:
-                mode, vals = saved[pb.name]
+            if pb.name in saved_rot:
+                mode, vals = saved_rot[pb.name]
                 if mode == 'QUATERNION':
                     pb.rotation_quaternion = vals
                 elif mode == 'AXIS_ANGLE':
@@ -700,6 +741,12 @@ class SimulationManager:
                     pb.rotation_axis_angle = (0.0, 0.0, 1.0, 0.0)
                 else:
                     pb.rotation_euler = (0.0, 0.0, 0.0)
+            if pb.name in saved_loc:
+                pb.location = saved_loc[pb.name]
+            elif fallback_identity and not pb.bone.use_connect:
+                layer = self._find_layer(arm_obj, pb.yume_layer)
+                if layer is not None and getattr(layer, "motion_mode", 'ROTATION') != 'ROTATION':
+                    pb.location = (0.0, 0.0, 0.0)
         arm_obj.update_tag(refresh={'DATA'})
 
     def reset_armature(self, scene, depsgraph, arm_obj, restore_pose: bool = True) -> None:
@@ -767,10 +814,114 @@ class SimulationManager:
                 continue
         return tuple(sig)
 
+    def _refresh_anim_cache(self, arm_obj, st: ArmatureSimState) -> None:
+        ad = getattr(arm_obj, "animation_data", None)
+        action = ad.action if ad is not None else None
+        slot = getattr(ad, "action_slot", None) if ad is not None else None
+        fcs = self._iter_action_fcurves(arm_obj, action) if action is not None else []
+        cache_key = (
+            action.name if action is not None else None,
+            getattr(slot, "handle", None) if slot is not None else None,
+            len(fcs),
+        )
+        if st.anim_cache_key == cache_key:
+            return
+        st.anim_cache_key = cache_key
+        st.anim_fcurves.clear()
+        if not fcs:
+            return
+        bone_set = set(st.bone_names)
+        for fc in fcs:
+            dp = fc.data_path
+            if not dp.startswith('pose.bones["'):
+                continue
+            end_q = dp.find('"].')
+            if end_q < 0:
+                continue
+            raw_name = dp[12:end_q].replace('\\"', '"').replace('\\\\', '\\')
+            if raw_name not in bone_set:
+                continue
+            prop = dp[end_q + 3:]
+            if prop in ("location", "rotation_quaternion", "rotation_euler", "rotation_axis_angle"):
+                st.anim_fcurves.setdefault(raw_name, {}).setdefault(prop, {})[int(fc.array_index)] = fc
+
+    def _sample_animated_base_pose(
+        self, pb, st: ArmatureSimState, frame: float, use_anim: bool
+    ) -> Tuple[Vector, Quaternion]:
+        """Return (base_local_loc, base_local_quat) for pb without ever feeding back simulated pose."""
+        saved_loc = st.saved_base_locations.get(pb.name)
+        base_loc = Vector(saved_loc) if saved_loc is not None else Vector((0.0, 0.0, 0.0))
+
+        saved_rot = st.saved_base_rotations.get(pb.name)
+        if saved_rot is not None:
+            smode, svals = saved_rot
+            if smode == 'QUATERNION':
+                base_q = Quaternion(svals).normalized()
+            elif smode == 'AXIS_ANGLE':
+                base_q = Quaternion(Vector((svals[1], svals[2], svals[3])), svals[0]).normalized()
+            else:
+                from mathutils import Euler
+                base_q = Euler(svals, smode).to_quaternion().normalized()
+        else:
+            base_q = Quaternion((1.0, 0.0, 0.0, 0.0))
+
+        if not use_anim:
+            return base_loc, base_q
+
+        curves = st.anim_fcurves.get(pb.name)
+        if not curves:
+            return base_loc, base_q
+
+        loc_c = curves.get("location")
+        if loc_c:
+            lx = loc_c[0].evaluate(frame) if 0 in loc_c else base_loc.x
+            ly = loc_c[1].evaluate(frame) if 1 in loc_c else base_loc.y
+            lz = loc_c[2].evaluate(frame) if 2 in loc_c else base_loc.z
+            base_loc = Vector((lx, ly, lz))
+
+        mode = pb.rotation_mode
+        if mode == 'QUATERNION':
+            qc = curves.get("rotation_quaternion")
+            if qc:
+                qw = qc[0].evaluate(frame) if 0 in qc else base_q.w
+                qx = qc[1].evaluate(frame) if 1 in qc else base_q.x
+                qy = qc[2].evaluate(frame) if 2 in qc else base_q.y
+                qz = qc[3].evaluate(frame) if 3 in qc else base_q.z
+                q = Quaternion((qw, qx, qy, qz))
+                if q.length_squared > 1e-8:
+                    base_q = q.normalized()
+        elif mode == 'AXIS_ANGLE':
+            ac = curves.get("rotation_axis_angle")
+            if ac:
+                ang = ac[0].evaluate(frame) if 0 in ac else 0.0
+                ax = ac[1].evaluate(frame) if 1 in ac else 0.0
+                ay = ac[2].evaluate(frame) if 2 in ac else 1.0
+                az = ac[3].evaluate(frame) if 3 in ac else 0.0
+                axis = Vector((ax, ay, az))
+                if axis.length_squared > 1e-8:
+                    base_q = Quaternion(axis.normalized(), ang).normalized()
+        else:
+            ec = curves.get("rotation_euler")
+            if ec:
+                from mathutils import Euler
+                cur_e = base_q.to_euler(mode)
+                ex = ec[0].evaluate(frame) if 0 in ec else cur_e.x
+                ey = ec[1].evaluate(frame) if 1 in ec else cur_e.y
+                ez = ec[2].evaluate(frame) if 2 in ec else cur_e.z
+                base_q = Euler((ex, ey, ez), mode).to_quaternion().normalized()
+
+        return base_loc, base_q
+
     def _apply_world_rotation_to_pose_bone(
-        self, arm_obj, pb, world_rot: Quaternion, parent_world_rot: Optional[Quaternion] = None, influence: float = 1.0
+        self,
+        arm_obj,
+        pb,
+        world_rot: Quaternion,
+        parent_world_rot: Optional[Quaternion] = None,
+        influence: float = 1.0,
+        base_local_q: Optional[Quaternion] = None,
     ) -> None:
-        """Apply simulated world rotation to PoseBone local rotation cleanly, blended by influence."""
+        """Apply simulated world rotation to PoseBone local rotation cleanly, blended from base_local_q."""
         arm_mat = arm_obj.matrix_world
         arm_inv_3 = arm_mat.inverted_safe().to_3x3()
 
@@ -793,7 +944,8 @@ class SimulationManager:
         local_q = local_rot_mat.to_quaternion().normalized()
 
         if influence < 0.9999:
-            local_q = Quaternion((1.0, 0.0, 0.0, 0.0)).slerp(local_q, max(0.0, min(1.0, influence)))
+            ref_q = base_local_q if base_local_q is not None else Quaternion((1.0, 0.0, 0.0, 0.0))
+            local_q = ref_q.slerp(local_q, max(0.0, min(1.0, influence)))
 
         mode = pb.rotation_mode
         if mode == 'QUATERNION':
@@ -803,6 +955,42 @@ class SimulationManager:
             pb.rotation_axis_angle = (angle, axis.x, axis.y, axis.z)
         else:
             pb.rotation_euler = local_q.to_euler(mode)
+
+    def _apply_world_location_to_pose_bone(
+        self,
+        arm_obj,
+        pb,
+        world_pos: Vector,
+        parent_world_pos: Optional[Vector] = None,
+        parent_world_rot: Optional[Quaternion] = None,
+        influence: float = 1.0,
+        base_local_loc: Optional[Vector] = None,
+        depsgraph=None,
+    ) -> None:
+        """Apply simulated world head position to PoseBone local location, blended from base_local_loc."""
+        if pb.bone.use_connect:
+            return
+        arm_inv = arm_obj.matrix_world.inverted_safe()
+        arm_head = arm_inv @ world_pos
+
+        if pb.parent is not None:
+            if parent_world_pos is not None and parent_world_rot is not None:
+                p_arm_pos = arm_inv @ parent_world_pos
+                p_arm_rot = (arm_inv.to_3x3() @ parent_world_rot.to_matrix()).normalized().to_quaternion()
+                p_arm_mat = Matrix.LocRotScale(p_arm_pos, p_arm_rot, Vector((1.0, 1.0, 1.0)))
+            else:
+                src_arm = arm_obj.evaluated_get(depsgraph) if depsgraph is not None else arm_obj
+                ep = src_arm.pose.bones.get(pb.parent.name)
+                p_arm_mat = ep.matrix if ep is not None else pb.parent.matrix
+            base_mat = p_arm_mat @ pb.parent.bone.matrix_local.inverted_safe() @ pb.bone.matrix_local
+        else:
+            base_mat = pb.bone.matrix_local
+
+        sim_local_loc = base_mat.inverted_safe() @ arm_head
+        if influence < 0.9999:
+            ref_loc = base_local_loc if base_local_loc is not None else Vector((0.0, 0.0, 0.0))
+            sim_local_loc = ref_loc.lerp(sim_local_loc, max(0.0, min(1.0, influence)))
+        pb.location = sim_local_loc
 
     def step_scene(self, scene, depsgraph, dt: float, sim_time: float, is_reset: bool = False) -> None:
         if self._is_stepping:
@@ -876,13 +1064,38 @@ class SimulationManager:
                     self._fill_transform(tf, pos + pos_shift, rot.normalized())
                     lib.yume_world_update_kinematic_convex(st.world_ptr, handle, ctypes.byref(tf), float(dt))
 
-                # Fill kinematic parent transforms for roots (using evaluated depsgraph for IK/constraints)
+                # Fill kinematic parent transforms for roots & animated local targets for Follow Animation
+                self._refresh_anim_cache(obj, st)
+                cur_frame = float(getattr(scene, "frame_current_final", scene.frame_current))
+                arm_scale = obj.matrix_world.to_scale()
+                avg_scale = (abs(arm_scale.x) + abs(arm_scale.y) + abs(arm_scale.z)) / 3.0
+                base_locs: List[Vector] = []
+                base_quats: List[Quaternion] = []
+                has_any_anim_target = False
+
                 for i, bname in enumerate(st.bone_names):
+                    pb = obj.pose.bones.get(bname)
+                    if pb is None:
+                        base_locs.append(Vector((0.0, 0.0, 0.0)))
+                        base_quats.append(Quaternion((1.0, 0.0, 0.0, 0.0)))
+                        self._fill_transform(st.target_local_buf[i], st.bone_rest_local_pos[i], st.bone_rest_local_rot[i])
+                        continue
                     if st.bone_parent_ids[i] < 0:
-                        pb = obj.pose.bones.get(bname)
-                        if pb is not None:
-                            p_pos, p_rot = self._parent_world_pose(obj, pb, depsgraph)
-                            self._fill_transform(st.kparent_buf[i], p_pos + pos_shift, p_rot)
+                        p_pos, p_rot = self._parent_world_pose(obj, pb, depsgraph)
+                        self._fill_transform(st.kparent_buf[i], p_pos + pos_shift, p_rot)
+
+                    b_loc, b_q = self._sample_animated_base_pose(pb, st, cur_frame, st.bone_use_anim[i])
+                    base_locs.append(b_loc)
+                    base_quats.append(b_q)
+                    rest_lp = st.bone_rest_local_pos[i]
+                    rest_lr = st.bone_rest_local_rot[i]
+                    if b_loc.length_squared > 1e-10 or abs(b_q.angle) > 1e-6:
+                        has_any_anim_target = True
+                        anim_lp = rest_lp + (rest_lr @ (b_loc * avg_scale))
+                        anim_lr = (rest_lr @ b_q).normalized()
+                        self._fill_transform(st.target_local_buf[i], anim_lp, anim_lr)
+                    else:
+                        self._fill_transform(st.target_local_buf[i], rest_lp, rest_lr)
 
                 # Fill bone collider transforms (using evaluated depsgraph so IK legs push skirts accurately)
                 col_count = len(st.collider_indices)
@@ -898,25 +1111,48 @@ class SimulationManager:
                     float(sim_time),
                     substeps,
                     st.kparent_buf,
+                    st.target_local_buf if has_any_anim_target else None,
                     st.collider_buf if col_count > 0 else None,
                     st.out_buf,
                 )
 
-                # Apply simulated rotations in topological order (parents before children)
+                # Read driver-evaluated Layer & Bone influences from evaluated depsgraph!
+                eval_arm = obj.evaluated_get(depsgraph) if depsgraph is not None else obj
+                eval_layers = getattr(eval_arm.data, "yume_layers", obj.data.yume_layers)
+                layer_inf = {l.name: float(l.influence) for l in eval_layers}
+
+                # Apply simulated locations & rotations in topological order (parents before children)
+                world_positions: List[Vector] = []
                 world_quats: List[Quaternion] = []
                 for i in range(len(st.bone_names)):
+                    p = st.out_buf[i].pos
                     r = st.out_buf[i].rot
+                    world_positions.append(Vector((p[0], p[1], p[2])) - pos_shift)
                     world_quats.append(Quaternion((r[3], r[0], r[1], r[2])).normalized())
 
-                layer_inf = {l.name: float(l.influence) for l in obj.data.yume_layers}
                 for i, bname in enumerate(st.bone_names):
                     pb = obj.pose.bones.get(bname)
                     if pb is None:
                         continue
+                    eval_pb = eval_arm.pose.bones.get(bname) if eval_arm is not obj else pb
+                    pb_inf = float(getattr(eval_pb, "yume_influence", getattr(pb, "yume_influence", 1.0)))
+                    eff_inf = max(0.0, min(1.0, layer_inf.get(pb.yume_layer, 1.0) * pb_inf))
+
                     p_idx = st.bone_parent_ids[i]
+                    p_wp = world_positions[p_idx] if p_idx >= 0 else None
                     p_wq = world_quats[p_idx] if p_idx >= 0 else None
-                    inf = layer_inf.get(pb.yume_layer, 1.0)
-                    self._apply_world_rotation_to_pose_bone(obj, pb, world_quats[i], p_wq, influence=inf)
+                    mm = st.bone_motion_modes[i]
+
+                    if mm in (bridge.YUME_MOTION_LOCATION, bridge.YUME_MOTION_BOTH):
+                        self._apply_world_location_to_pose_bone(
+                            obj, pb, world_positions[i], p_wp, p_wq,
+                            influence=eff_inf, base_local_loc=base_locs[i], depsgraph=depsgraph,
+                        )
+                    if mm in (bridge.YUME_MOTION_ROTATION, bridge.YUME_MOTION_BOTH):
+                        self._apply_world_rotation_to_pose_bone(
+                            obj, pb, world_quats[i], p_wq,
+                            influence=eff_inf, base_local_q=base_quats[i],
+                        )
 
                 # Ensure Blender updates pose matrices cleanly for viewport (skip during background render)
                 if not self.is_rendering:
@@ -1004,27 +1240,16 @@ class SimulationManager:
             arm_obj.animation_data.action = bpy.data.actions.new(name=f"{arm_obj.name}_YumeBaked")
         action = arm_obj.animation_data.action
 
-        # Optionally clear existing rotation keyframes inside [f_start..f_end] on target bones
-        if overwrite_range and action is not None:
-            rot_paths = set()
-            for pb in target_bones:
-                esc = pb.name.replace("\\", "\\\\").replace('"', '\\"')
-                prefix = f'pose.bones["{esc}"].'
-                rot_paths.add(prefix + "rotation_quaternion")
-                rot_paths.add(prefix + "rotation_euler")
-                rot_paths.add(prefix + "rotation_axis_angle")
-            for fc in self._iter_action_fcurves(arm_obj, action):
-                if fc.data_path not in rot_paths:
-                    continue
-                kps = fc.keyframe_points
-                removed_any = False
-                for idx in range(len(kps) - 1, -1, -1):
-                    x = kps[idx].co.x
-                    if (f_start - 1e-4) <= x <= (f_end + 1e-4):
-                        kps.remove(kps[idx], fast=True)
-                        removed_any = True
-                if removed_any:
-                    fc.update()
+        # Map each target bone to whether we bake location / rotation
+        bone_bake_modes: Dict[str, Tuple[bool, bool]] = {}
+        for pb in target_bones:
+            layer = self._find_layer(arm_obj, pb.yume_layer)
+            mm = getattr(layer, "motion_mode", 'ROTATION') if layer else 'ROTATION'
+            if pb.bone.use_connect:
+                mm = 'ROTATION'
+            bake_loc = mm in ('LOCATION', 'BOTH')
+            bake_rot = mm in ('ROTATION', 'BOTH')
+            bone_bake_modes[pb.name] = (bake_loc, bake_rot)
 
         # Temporarily disable playback handler during bake
         was_realtime = self.realtime_active
@@ -1048,15 +1273,17 @@ class SimulationManager:
                     t = (f_start - eff_preroll + p) * dt
                     self.step_scene(scene, depsgraph, dt, t, is_reset=False)
 
-            # Simulate every frame across [f_start..f_end] for full accuracy
+            # Simulate every frame across [f_start..f_end] BEFORE overwriting keys so Follow Animation reads original curves!
             frames_list = list(range(f_start, f_end + 1))
-            recorded: Dict[str, List[Quaternion]] = {pb.name: [] for pb in target_bones}
+            recorded_rot: Dict[str, List[Quaternion]] = {pb.name: [] for pb in target_bones}
+            recorded_loc: Dict[str, List[Vector]] = {pb.name: [] for pb in target_bones}
 
             for frame in frames_list:
                 scene.frame_set(frame)
                 depsgraph = context.evaluated_depsgraph_get()
                 self.step_scene(scene, depsgraph, dt, frame * dt, is_reset=False)
                 for pb in target_bones:
+                    recorded_loc[pb.name].append(pb.location.copy())
                     if pb.rotation_mode == 'QUATERNION':
                         q = pb.rotation_quaternion.copy()
                     elif pb.rotation_mode == 'AXIS_ANGLE':
@@ -1064,19 +1291,47 @@ class SimulationManager:
                         q = Quaternion(Vector((aa[1], aa[2], aa[3])), aa[0])
                     else:
                         q = pb.rotation_euler.to_quaternion()
-                    recorded[pb.name].append(q.normalized())
+                    recorded_rot[pb.name].append(q.normalized())
 
             # If Seamless Loop Bake is ON, cross-fade tail frames smoothly to match frame_start exactly
             if eff_loop and len(frames_list) > 4:
                 blend_n = min(8, max(2, len(frames_list) // 5))
                 n_tot = len(frames_list)
-                for bname, quats in recorded.items():
-                    q_start = quats[0]
+                for bname in recorded_rot:
+                    q_start = recorded_rot[bname][0]
+                    l_start = recorded_loc[bname][0]
                     for k in range(blend_n):
                         idx = n_tot - blend_n + k
                         u = float(k + 1) / float(blend_n)
                         w = u * u * (3.0 - 2.0 * u)
-                        quats[idx] = quats[idx].slerp(q_start, w).normalized()
+                        recorded_rot[bname][idx] = recorded_rot[bname][idx].slerp(q_start, w).normalized()
+                        recorded_loc[bname][idx] = recorded_loc[bname][idx].lerp(l_start, w)
+
+            # Clear existing keys inside [f_start..f_end] on target channels AFTER simulating
+            if overwrite_range and action is not None:
+                clear_paths = set()
+                for pb in target_bones:
+                    bake_loc, bake_rot = bone_bake_modes[pb.name]
+                    esc = pb.name.replace("\\", "\\\\").replace('"', '\\"')
+                    prefix = f'pose.bones["{esc}"].'
+                    if bake_loc:
+                        clear_paths.add(prefix + "location")
+                    if bake_rot:
+                        clear_paths.add(prefix + "rotation_quaternion")
+                        clear_paths.add(prefix + "rotation_euler")
+                        clear_paths.add(prefix + "rotation_axis_angle")
+                for fc in self._iter_action_fcurves(arm_obj, action):
+                    if fc.data_path not in clear_paths:
+                        continue
+                    kps = fc.keyframe_points
+                    removed_any = False
+                    for idx in range(len(kps) - 1, -1, -1):
+                        x = kps[idx].co.x
+                        if (f_start - 1e-4) <= x <= (f_end + 1e-4):
+                            kps.remove(kps[idx], fast=True)
+                            removed_any = True
+                    if removed_any:
+                        fc.update()
 
             # Write clean keyframes at the requested frame step (always including f_end)
             keyed_count = 0
@@ -1085,17 +1340,22 @@ class SimulationManager:
                     continue
                 keyed_count += 1
                 for pb in target_bones:
-                    q = recorded[pb.name][f_idx]
-                    if pb.rotation_mode == 'QUATERNION':
-                        pb.rotation_quaternion = q
-                        pb.keyframe_insert(data_path="rotation_quaternion", frame=frame)
-                    elif pb.rotation_mode == 'AXIS_ANGLE':
-                        axis, angle = q.to_axis_angle()
-                        pb.rotation_axis_angle = (angle, axis.x, axis.y, axis.z)
-                        pb.keyframe_insert(data_path="rotation_axis_angle", frame=frame)
-                    else:
-                        pb.rotation_euler = q.to_euler(pb.rotation_mode)
-                        pb.keyframe_insert(data_path="rotation_euler", frame=frame)
+                    bake_loc, bake_rot = bone_bake_modes[pb.name]
+                    if bake_loc:
+                        pb.location = recorded_loc[pb.name][f_idx]
+                        pb.keyframe_insert(data_path="location", frame=frame)
+                    if bake_rot:
+                        q = recorded_rot[pb.name][f_idx]
+                        if pb.rotation_mode == 'QUATERNION':
+                            pb.rotation_quaternion = q
+                            pb.keyframe_insert(data_path="rotation_quaternion", frame=frame)
+                        elif pb.rotation_mode == 'AXIS_ANGLE':
+                            axis, angle = q.to_axis_angle()
+                            pb.rotation_axis_angle = (angle, axis.x, axis.y, axis.z)
+                            pb.keyframe_insert(data_path="rotation_axis_angle", frame=frame)
+                        else:
+                            pb.rotation_euler = q.to_euler(pb.rotation_mode)
+                            pb.keyframe_insert(data_path="rotation_euler", frame=frame)
 
             # Optionally mute baked layers so simulation doesn't double-apply over baked keyframes
             if mute_layers and bone_set is None:

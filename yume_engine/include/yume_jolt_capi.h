@@ -17,7 +17,13 @@
 extern "C" {
 #endif
 
-#define YUME_JOLT_ABI_VERSION 4
+#define YUME_JOLT_ABI_VERSION 5
+
+typedef enum YumeMotionMode {
+    YUME_MOTION_ROTATION = 0,
+    YUME_MOTION_LOCATION = 1,
+    YUME_MOTION_BOTH     = 2
+} YumeMotionMode;
 
 typedef struct YumeWorld YumeWorld;
 
@@ -79,13 +85,15 @@ typedef struct YumeBoneDesc {
     float wind_influence;       // 0..5
     float wind_phase;           // Spatial phase offset (radians)
 
-    // Cloth/Skirt virtual surface parameters
+    // Cloth/Skirt virtual surface & motion parameters
     uint8_t bone_shape_type;    // 0 = Hair/Tail chain, 1 = Skirt/Cloth surface
     uint8_t has_outward;        // 1 = outward_local defines the exterior side of the cloth/skirt
-    uint8_t _pad_shape[2];
+    uint8_t motion_mode;        // YumeMotionMode: 0 = Rotation, 1 = Location, 2 = Rotation + Location
+    uint8_t _pad_shape;
     float panel_width;          // Extra margin / virtual width hint
     float panel_thickness;      // Cloth surface thickness (meters)
     float outward_local[3];     // Outward unit vector in kinematic parent (waist) local space
+    float translation_limit;    // Max head translation radius in meters (0 = unlimited)
 } YumeBoneDesc;
 
 typedef enum YumeColliderShape {
@@ -179,12 +187,14 @@ YUME_API void yume_world_reset(
     const YumeTransform* collider_transforms);
 
 // Advance simulation by dt seconds using `substeps` internal steps.
+// `target_local_poses` is optional (NULL = static rest pose; non-NULL = live per-bone animated target relative to parent).
 YUME_API void yume_world_step(
     YumeWorld* world,
     float dt,
     float sim_time,
     int32_t substeps,
     const YumeTransform* kinematic_parents,
+    const YumeTransform* target_local_poses,
     const YumeTransform* collider_transforms,
     YumeTransform* out_bone_transforms);
 

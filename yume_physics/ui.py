@@ -170,6 +170,10 @@ class VIEW3D_PT_yume_layers(bpy.types.Panel):
         mod_row.prop(layer, "use_wind", text="Wind", toggle=True, icon='FORCE_WIND')
         mod_row.prop(layer, "use_collisions", text="Collisions", toggle=True, icon='MOD_PHYSICS')
         layout.prop(layer, "influence", slider=True)
+        if context.mode == 'POSE':
+            apb = context.active_pose_bone
+            if apb is not None and apb.yume_enabled:
+                layout.prop(apb, "yume_influence", text=f"Bone ({apb.name})", slider=True)
 
         # --- Presets FIRST & expanded by default (filtered by active layer category) ---
         settings = context.scene.yume_settings
@@ -203,17 +207,25 @@ class VIEW3D_PT_yume_layers(bpy.types.Panel):
         if body is not None:
             pbox = body.box()
             col = pbox.column(align=True)
+            row_mm = col.row(align=True)
+            row_mm.prop(layer, "motion_mode", expand=True)
+            col.separator(factor=0.4)
             col.prop(layer, "stiffness", slider=True)
             col.prop(layer, "damping", slider=True)
             col.prop(layer, "gravity_scale", slider=True)
+            col.separator(factor=0.4)
+            col.prop(layer, "use_animation", icon='ACTION')
 
             if adv:
                 col.separator()
                 col.prop(layer, "mass")
                 col.prop(layer, "air_drag")
                 col.prop(layer, "chain_falloff")
-                col.prop(layer, "swing_limit")
-                col.prop(layer, "twist_limit")
+                if layer.motion_mode != 'LOCATION':
+                    col.prop(layer, "swing_limit")
+                    col.prop(layer, "twist_limit")
+                if layer.motion_mode != 'ROTATION':
+                    col.prop(layer, "translation_limit")
 
         # --- Collapsible: Wind (collapsed by default, right below Physics — active immediately when Wind toggle is ON!) ---
         if layer.use_wind:

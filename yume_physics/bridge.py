@@ -7,11 +7,15 @@ import tempfile
 from pathlib import Path
 from typing import Optional
 
-YUME_JOLT_ABI_VERSION = 4
+YUME_JOLT_ABI_VERSION = 5
 
 YUME_SHAPE_SPHERE = 0
 YUME_SHAPE_CAPSULE = 1
 YUME_SHAPE_BOX = 2
+
+YUME_MOTION_ROTATION = 0
+YUME_MOTION_LOCATION = 1
+YUME_MOTION_BOTH = 2
 
 
 class YumeTransform(ctypes.Structure):
@@ -72,10 +76,12 @@ class YumeBoneDesc(ctypes.Structure):
         ("wind_phase", ctypes.c_float),
         ("bone_shape_type", ctypes.c_uint8),
         ("has_outward", ctypes.c_uint8),
-        ("_pad_shape", ctypes.c_uint8 * 2),
+        ("motion_mode", ctypes.c_uint8),
+        ("_pad_shape", ctypes.c_uint8),
         ("panel_width", ctypes.c_float),
         ("panel_thickness", ctypes.c_float),
         ("outward_local", ctypes.c_float * 3),
+        ("translation_limit", ctypes.c_float),
     ]
 
 
@@ -308,6 +314,7 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
 
     lib.yume_world_step.argtypes = [
         c_void_p, c_float, c_float, c_int32,
+        ctypes.POINTER(YumeTransform),
         ctypes.POINTER(YumeTransform),
         ctypes.POINTER(YumeTransform),
         ctypes.POINTER(YumeTransform),
